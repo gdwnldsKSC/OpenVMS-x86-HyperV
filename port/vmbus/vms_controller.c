@@ -1,0 +1,219 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026, gdwnldsKSC
+ */
+
+/* Single XBUS controller, permanently resident once connected. */
+#include "vms_controller.h"
+#include <adpdef.h>
+#include <busdef.h>
+#include <dcdef.h>
+#include <dyndef.h>
+#include <fkbdef.h>
+#include <spldef.h>
+#include <ssdef.h>
+
+#ifndef VMBUS_KERNEL
+#error Build with the executive interfaces
+#endif
+
+#ifdef VMBUS_PRIVATE_ISR
+#define queue_fork vms_test_fork
+#else
+#define queue_fork exe_std$primitive_fork
+#endif
+extern void queue_fork(int64, int64, FKB *);
+extern uint64_t HV_VMBUS_RDMSR(uint32_t);
+
+/* XBUS packs the eight ACPI ID characters into a little-endian quadword. */
+#define MSFT1000_ID 0x303030315446534dULL
+#define CONTACT_POLLS 4096
+
+struct hv_controller {
+	struct vms_vector vector;
+	struct vms_irq irq;
+	struct vmbus_platform platform;
+	struct vmbus_transport transport;
+	struct vmbus_softc bus;
+	DDB *ddb;
+	UCB *unit;
+	FKB fork;
+	volatile uint32_t busy;
+	int error;
+	bool ready;
+};
+
+#pragma extern_model save
+#pragma extern_model strict_refdef "EXEC$NONPAGED_DATA"
+struct hv_controller hv_controller;
+#pragma extern_model restore
+
+static bool
+match(BUSARRAYENTRY *bae)
+{
+	return (bae != NULL && !bae->busarray$v_invalid_bae &&
+	    bae->busarray$q_hw_id == MSFT1000_ID && hyperv_identify());
+}
+
+/* Optional adapter discovery hook, before the executive connects a CRB.
+ * A normal XBUS connection already supplies a route at ctrlinit time. */
+int
+hv_discover(BUSARRAYENTRY *bae)
+{
+	if (!match(bae))
+		return (ENXIO);
+	return (vms_vector_alloc(&hv_controller.vector, bae));
+}
+
+static BUSARRAYENTRY *
+controller_entry(IDB *idb, CRB *crb)
+{
+	ADP *adp;
+	BUSARRAY_HEADER *array;
+	BUSARRAYENTRY *bae;
+	unsigned node;
+
+	if (idb == NULL || crb == NULL || idb->idb$w_size < IDB$K_BASE_LENGTH ||
+	    crb->crb$w_size < CRB$K_LENGTH)
+		return (NULL);
+	adp = idb->idb$ps_adp;
+	if (adp == NULL || adp->adp$l_adptype != AT$_XBUS)
+		return (NULL);
+	array = adp->adp$ps_bus_array;
+	node = crb->crb$l_node;
+	if (array == NULL || array->busarray$ps_parent_adp != adp ||
+	    array->busarray$l_bus_type != BUS$_XBUS ||
+	    node >= array->busarray$l_bus_node_cnt)
+		return (NULL);
+	bae = (BUSARRAYENTRY *)array->busarray$q_entry_list + node;
+	if (bae->busarray$ps_crb != crb || !match(bae))
+		return (NULL);
+	return (bae);
+}
+
+static bool
+connected(struct hv_controller *sc, IDB *idb, DDB *ddb, CRB *crb)
+{
+	return (ddb != NULL && sc->ddb == ddb && sc->irq.crb == crb &&
+	    sc->irq.idb == idb && sc->irq.allocation == &sc->vector &&
+	    sc->vector.bae == controller_entry(idb, crb) &&
+	    vms_irq_installed(&sc->irq));
+}
+
+/* Configuration is serialized by the executive. Never request a second
+ * hardware vector after connection or take over another driver's ISR. */
+int
+hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
+{
+	struct hv_controller *sc = &hv_controller;
+	struct vms_vector *v = &sc->vector;
+	BUSARRAYENTRY *bae;
+	bool imported;
+
+	if (sc->ddb != NULL)
+		return (connected(sc, idb, ddb, crb) ? SS$_NORMAL : SS$_DEVOFFLINE);
+	bae = controller_entry(idb, crb);
+	if (bae == NULL || ddb == NULL)
+		return (SS$_NOSUCHDEV);
+	imported = v->bae == NULL;
+	if (imported) {
+		v->bae = bae;
+		v->route.vector = bae->busarray$l_ivec;
+		v->route.scb_offset = bae->busarray$l_scb_offset;
+		v->published = true;
+	}
+	if (v->bae != bae || vms_vector_install(v, &sc->irq, crb, idb)) {
+		if (imported)
+			memset(v, 0, sizeof(*v));
+		return (SS$_DEVOFFLINE);
+	}
+	sc->ddb = ddb;
+	return (SS$_NORMAL);
+}
+
+/* A lost response can leave the host using our pages. Do not free them
+ * until UNLOAD is acknowledged and all register restores have succeeded. */
+static int
+rollback(struct hv_controller *sc)
+{
+	if (sc->transport.owner != NULL && vmbus_transport_disconnect(&sc->bus))
+		return (EISCONN);
+	if (sc->platform.transport != NULL && vmbus_platform_stop(&sc->platform))
+		return (EISCONN);
+	return (vmbus_dma_free(&sc->transport));
+}
+
+/* Recheck after queuing. Power or the unit association may have changed
+ * while this controller waited for its fork lock. */
+static bool
+unit_valid(struct hv_controller *sc, IDB *idb, UCB *unit)
+{
+	return (unit != NULL && unit->ucb$w_unit == 0 &&
+	    !unit->ucb$v_power && !unit->ucb$v_tim &&
+	    (sc->unit == NULL || sc->unit == unit) &&
+	    connected(sc, idb, unit->ucb$l_ddb, unit->ucb$l_crb));
+}
+
+static int
+attach(struct hv_controller *sc)
+{
+	int error;
+
+	/* A primitive fork runs locally. Do not migrate or change affinity at
+	 * fork IPL. Check the VP before touching even a retained connection. */
+	if (!unit_valid(sc, sc->irq.idb, sc->unit) ||
+	    HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) != 0)
+		return (ENXIO);
+	if (sc->transport.msg.vaddr != NULL && rollback(sc))
+		return (EISCONN);
+	sc->transport.polls = CONTACT_POLLS;
+	error = vmbus_dma_alloc(&sc->transport);
+	if (error)
+		return (error);
+	/* Require an existing guest ID. Never invent a vendor identifier. */
+	error = vmbus_vms_start(&sc->platform, &sc->transport, &sc->irq.ops,
+	    &sc->irq, 0);
+	if (!error)
+		error = vmbus_transport_connect(&sc->bus, &sc->transport);
+	if (error && rollback(sc))
+		return (EISCONN);
+	return (error);
+}
+
+void
+hv_start(int64 fr3, int64 fr4, FKB *fork)
+{
+	struct hv_controller *sc = &hv_controller;
+
+	if (fork != &sc->fork || !atomic_load_acq_32(&sc->busy))
+		return;
+	sc->error = attach(sc);
+	sc->ready = sc->error == 0;
+	atomic_store_rel_32(&sc->busy, 0);
+}
+
+/* Called at power IPL. The controller has no user QIOs. Keep the UCB
+ * offline even after successful internal contact with the host. */
+int
+hv_unitinit(IDB *idb, UCB *unit)
+{
+	struct hv_controller *sc = &hv_controller;
+	FKB *fork = &sc->fork;
+
+	if (!unit_valid(sc, idb, unit))
+		return (SS$_DEVOFFLINE);
+	if (__ATOMIC_OR_LONG(&sc->busy, 1) != 0)
+		return (SS$_NORMAL);
+	mb();
+	if (sc->ready) {
+		atomic_store_rel_32(&sc->busy, 0);
+		return (SS$_NORMAL);
+	}
+	sc->unit = unit;
+	fork->fkb$w_size = sizeof(*fork);
+	fork->fkb$b_type = DYN$C_FRK;
+	fork->fkb$b_flck = SPL$C_IOLOCK8;
+	fork->fkb$l_fpc = hv_start;
+	mb();
+	queue_fork(0, 0, fork);
+	return (SS$_NORMAL);
+}

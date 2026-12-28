@@ -1,0 +1,11 @@
+! SPDX-License-Identifier: BSD-2-Clause
+! Copyright (c) 2026, gdwnldsKSC
+! SYS$USER_CONFIG.DAT fragment for the independent XBUS controller.
+! Do not combine with the MSFT1000 alias to the system provider.
+device = "Hyper-V VMBus controller"
+    name = HV
+    driver = SYS$HVDRIVER.EXE
+    adapter = XBUS
+    id = "MSFT1000"
+    num_vectors = 1
+end_device

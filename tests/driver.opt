@@ -1,0 +1,30 @@
+! SPDX-License-Identifier: BSD-2-Clause
+! Copyright (c) 2026, gdwnldsKSC
+CLUSTER=VMSDRIVER,,,-
+ [.tests.driver]vms_driver.obj,-
+ [.tests.driver]vms_controller.obj,-
+ [.tests.driver]vms_dispatch.obj,-
+ [.tests.driver]vms_vector.obj,-
+ [.tests.driver]vms_busdma.obj,-
+ [.tests.driver]vms_hypercall.obj,-
+ [.tests.driver]vmbus_intr.obj,-
+ [.tests.driver]vmbus_br.obj,-
+ [.tests.driver]vmbus_chan.obj,-
+ [.tests.driver]vmbus.obj,-
+ [.tests.driver]vmbus_transport.obj,-
+ [.tests.driver]hyperv_busdma.obj,-
+ [.tests.driver]hyperv_machdep.obj,-
+ [.tests.driver]hyperv_x86.obj,-
+ [.tests.driver]vmbus_platform.obj,-
+ [.tests.driver]hv_x86.obj,-
+ SYS$LIBRARY:VMS$VOLATILE_PRIVATE_INTERFACES.OLB/INCLUDE=(DRIVER_TABLES,DRIVER_TABLE_INIT,BUGCHECK_CODES),-
+ SYS$LIBRARY:STARLET.OLB/INCLUDE=(SYS$DOINIT,SYS$DRIVER_INIT)
+SYS$LOADABLE_IMAGES:SYS$PLATFORM_SUPPORT.EXE/SHAREABLE/SELECTIVE_SEARCH
+SYS$LOADABLE_IMAGES:SYS$BASE_IMAGE.EXE/SHAREABLE/SELECTIVE_SEARCH
+SYS$LIBRARY:SYS$PUBLIC_VECTORS.EXE/SHAREABLE/SELECTIVE_SEARCH
+SYS$LIBRARY:STARLET.OLB/LIBRARY
+NAME=SYS$HVDRIVER
+IDENTIFICATION="HV-01"
+GSMATCH=ALWAYS,0,0
+PSECT_ATTR=HV_CALL_PAGE,PAGE,EXE,NOWRT
+COLLECT=HV_PAGE/ATTRIBUTES=RESIDENT,HV_CALL_PAGE

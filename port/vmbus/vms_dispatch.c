@@ -53,10 +53,14 @@ dedicated(CRB *crb, IDB *idb, uint32_t offset)
 	    (uint32_t)idb->idb$l_vector == offset);
 }
 
-static bool
-owns_entry(struct vms_irq *irq)
+bool
+vms_irq_installed(const struct vms_irq *irq)
 {
-	VEC *vec = first_vector(irq->crb);
+	VEC *vec;
+
+	if (irq == NULL || irq->crb == NULL || irq->idb == NULL)
+		return (false);
+	vec = first_vector(irq->crb);
 
 	return ((irq->allocation == NULL ||
 	    (irq->route.vector == irq->allocation->route.vector &&
@@ -102,7 +106,7 @@ bind_irq(void *arg, void (*handler)(void *), void *cookie, unsigned *vector)
 	    !valid_address(cookie) || vector == NULL)
 		return (EINVAL);
 	if (atomic_load_acq_32(&irq->gate) != IRQ_CLOSED ||
-	    irq->handler != NULL || !owns_entry(irq) ||
+	    irq->handler != NULL || !vms_irq_installed(irq) ||
 	    !dedicated(irq->crb, irq->idb, irq->route.scb_offset))
 		return (EBUSY);
 
@@ -200,7 +204,7 @@ vms_irq_remove(struct vms_irq *irq)
 	if (irq == NULL || irq->crb == NULL)
 		return (EINVAL);
 	if (irq->handler != NULL || atomic_load_acq_32(&irq->gate) != IRQ_CLOSED ||
-	    !owns_entry(irq))
+	    !vms_irq_installed(irq))
 		return (EBUSY);
 
 	/* The controller must have stopped and synchronized OS delivery

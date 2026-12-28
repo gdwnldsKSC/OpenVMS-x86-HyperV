@@ -41,6 +41,7 @@ struct vms_irq {
  * executive owns the vector allocation, IDB, adapter and CRB lifetime. */
 int vms_irq_install(struct vms_irq *, struct _crb *, struct _idb *,
     const struct vms_irq_route *);
+bool vms_irq_installed(const struct vms_irq *);
 int vms_irq_remove(struct vms_irq *);
 void vms_irq_dispatch(struct _idb *, int);
 
