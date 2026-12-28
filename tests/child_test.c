@@ -1,0 +1,313 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026, gdwnldsKSC
+ */
+
+/* Simulated Hyper-V at the hypercall boundary. Exercise the production
+ * offer scan, per-frame GPADL, channel open, waits and VSTOR client. */
+#include "storage_peer.h"
+#include "vms_children.h"
+
+#ifndef VMBUS_PRIVATE_ISR
+#error Process-private controller test only
+#endif
+
+enum scenario {
+	NORMAL, EMPTY, FULL, MULTIPLE, REPEATED_ID, REPEATED_DEVICE, NO_MEMORY,
+	CONTACT_TIMEOUT, RETAIN_RINGS
+};
+
+static struct {
+	struct vmbus_transport *t;
+	struct peer control;
+	struct storage_peer storage;
+	enum scenario scenario;
+	unsigned allocations, frees, contacts, unloads, extra;
+	uint64_t page[6][FRAME / 8];
+	uint64_t frames[128];
+	uint64_t rings[128 * FRAME / 8];
+} host;
+
+int
+hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
+{
+	unsigned i;
+
+	CHECK(host.control.offer == 4 && !host.control.reply);
+	CHECK(!dma->vaddr && bytes == sizeof(host.rings) && !host.allocations);
+	if (host.scenario == NO_MEMORY)
+		return (ENOMEM);
+	for (i = 0; i < 128; i++)
+		host.frames[i] = base_pfn + 128 + i * 3;
+	dma->vaddr = host.rings;
+	dma->paddr = host.frames[0] * FRAME;
+	dma->size = bytes;
+	dma->page_count = 128;
+	dma->pages = host.frames;
+	host.control.pfns = host.frames;
+	host.allocations++;
+	return (hyperv_dma_rings(dma, 64 * FRAME, &host.storage.rings));
+}
+
+void
+hyperv_dma_free(struct hyperv_dma *dma)
+{
+	CHECK(dma->vaddr == host.rings && !host.t->owner->primary);
+	CHECK(host.allocations == 1 && !host.frees && !host.unloads);
+	CHECK(!host.control.reply);
+	host.frees++;
+	memset(dma, 0, sizeof(*dma));
+}
+
+static struct vmbus_message *
+slot(void)
+{
+	return ((struct vmbus_message *)host.page[0] + 2);
+}
+
+static void
+response(unsigned type)
+{
+	struct vmbus_message *msg = slot();
+
+	CHECK(!msg->msg_type);
+	memset(msg, 0, sizeof(*msg));
+	msg->msg_type = 1;
+	msg->msg_dsize = type == 15 ? 16 : 8;
+	put(msg->msg_data, type);
+	if (type == 15)
+		msg->msg_data[8] = 1;
+}
+
+static void
+poll_peer(void *arg)
+{
+	struct vmbus_message msg = { 0 };
+	struct peer *ctl = &host.control;
+	int error;
+
+	if (!ctl->reply)
+		return;
+	CHECK(!slot()->msg_type);
+	if (host.scenario == FULL) {
+		/* All nonzero channel IDs, then DONE in the last valid slot. */
+		unsigned id = ++ctl->offer;
+
+		msg.msg_type = 1;
+		if (id < 2048) {
+			msg.msg_dsize = 196;
+			put(msg.msg_data, 1);
+			put(msg.msg_data + 24, id);
+			put(msg.msg_data + 184, id);
+		} else {
+			ctl->reply = 0;
+			msg.msg_dsize = 8;
+			put(msg.msg_data, 4);
+		}
+		*slot() = msg;
+		return;
+	}
+	error = receive_message(ctl, &msg);
+	if (error == ETIMEDOUT)
+		return;
+	CHECK(!error);
+	if (word(msg.msg_data) == 4 && !host.extra &&
+	    (host.scenario == MULTIPLE || host.scenario == REPEATED_ID ||
+	    host.scenario == REPEATED_DEVICE)) {
+		/* A second SCSI offer after the selected primary, before DONE. */
+		host.extra++;
+		ctl->offer = 3;
+		ctl->reply = 1;
+		msg.msg_dsize = 196;
+		put(msg.msg_data, 1);
+		memcpy(msg.msg_data + 8, &storage, 16);
+		msg.msg_data[24] = host.scenario == REPEATED_DEVICE ? 0x5a : 0x5b;
+		put(msg.msg_data + 184, host.scenario == REPEATED_ID ? RELID - 1 : RELID + 1);
+		put(msg.msg_data + 192, 0x124);
+	}
+	*slot() = msg;
+}
+
+static uint64_t
+hypercall(void *arg, uint64_t code, uint64_t input)
+{
+	struct hypercall_postmsg_in *post = (void *)host.page[5];
+	uint8_t *p = post->hc_data;
+
+	CHECK(input == host.t->input.paddr);
+	if (code == HYPERCALL_SIGNAL_EVENT) {
+		CHECK(word((uint8_t *)post) == 0x123 && !host.frees);
+		CHECK(host_step(&host.storage) == 0);
+		return (0);
+	}
+	CHECK(code == HYPERCALL_POST_MESSAGE && post->hc_connid == 1);
+	switch (word(p)) {
+	case 14:
+		CHECK(++host.contacts == 1);
+		if (host.scenario != CONTACT_TIMEOUT)
+			response(15);
+		break;
+	case 16:
+		CHECK(!host.control.reply);
+		CHECK(host.allocations == host.frees && ++host.unloads == 1);
+		if (host.scenario != CONTACT_TIMEOUT)
+			response(17);
+		break;
+	default:
+		if (post_message(&host.control, p, post->hc_dsize))
+			return (5);
+		if (word(p) == 3 && host.scenario == EMPTY)
+			host.control.offer = 3;
+	}
+	return (0);
+}
+
+static void
+prepare(struct vmbus_transport *t, enum scenario scenario)
+{
+	struct hyperv_dma *pages[] = {
+		&t->msg, &t->event, &t->shared, &t->mnf1, &t->mnf2, &t->input
+	};
+	unsigned i;
+
+	CHECK(!host.t && !t->owner);
+	memset(&host, 0, sizeof(host));
+	host.t = t;
+	host.scenario = scenario;
+	vmbus_rxbr_init(&host.storage.rx);
+	vmbus_txbr_init(&host.storage.tx);
+	host.storage.next = 7;
+	host.storage.target = 0x0600;
+	host.control.tx_pages = 64;
+	host.control.pages = 128;
+	if (scenario == RETAIN_RINGS) {
+		host.storage.response = REJECT_END;
+		host.control.fault = WRONG_DISCONNECT;
+	}
+	for (i = 0; i < 6; i++) {
+		pages[i]->vaddr = host.page[i];
+		pages[i]->paddr = (base_pfn + i) * FRAME;
+		pages[i]->size = FRAME;
+	}
+	t->arg = &host;
+	t->hypercall = hypercall;
+	t->eom = poll_peer;
+	t->poll = poll_peer;
+	t->polls = 8;
+}
+
+/* The controller drives three attempts through its registered callbacks. */
+void
+child_test_start(struct vmbus_transport *t, unsigned attempt)
+{
+	prepare(t, attempt == 1 ? CONTACT_TIMEOUT : attempt == 2 ? RETAIN_RINGS : NORMAL);
+}
+
+void
+child_test_stop(struct vmbus_transport *t)
+{
+	CHECK(t == host.t && !t->owner && host.unloads == 1);
+	CHECK(host.allocations == host.frees);
+	if (host.scenario == RETAIN_RINGS)
+		CHECK(strcmp(host.control.trace, "QGSSSSOCDD") == 0);
+	vmbus_rxbr_deinit(&host.storage.rx);
+	vmbus_txbr_deinit(&host.storage.tx);
+	t->arg = NULL;
+	t->hypercall = NULL;
+	t->poll = t->eom = NULL;
+	host.t = NULL;
+}
+
+void
+child_test_stage(unsigned attempt)
+{
+	struct vmbus_softc *bus = host.t->owner;
+
+	CHECK(bus && host.contacts == 1 && !host.frees);
+	if (attempt == 1) {
+		CHECK(host.unloads == 1 && host.t->unloading && !host.allocations);
+		response(17);	/* delayed UNLOAD_RESPONSE */
+		return;
+	}
+	CHECK(!host.unloads && host.allocations == 1 && bus->primary);
+	CHECK(host.storage.accepted == 0x0600 && host.storage.calls == 5);
+	if (attempt == 2) {
+		CHECK(!bus->primary->ch_opened && bus->primary->ch_bufring_gpadl);
+		CHECK(strcmp(host.control.trace, "QGSSSSOCD") == 0);
+		host.control.fault = OK;
+	} else {
+		CHECK(bus->primary->ch_opened && bus->event_id == RELID);
+		CHECK(strcmp(host.control.trace, "QGSSSSO") == 0);
+	}
+}
+
+static void
+exercise(enum scenario scenario, enum fault fault, int expected)
+{
+	static struct vms_children children;
+	struct vmbus_inventory *inv = &children.devices;
+	struct vmbus_transport t = { 0 };
+	struct vmbus_softc bus = { 0 };
+
+	prepare(&t, scenario);
+	host.control.fault = fault;
+	CHECK(vmbus_transport_connect(&bus, &t) == 0);
+	CHECK(vms_children_attach(&children, &t) == expected);
+	if (scenario == NO_MEMORY || fault == NEGATIVE_OPEN) {
+		CHECK(inv->complete && !children.attached && bus.primary);
+		CHECK(host.allocations == (fault == NEGATIVE_OPEN));
+	} else if (expected) {
+		CHECK(!inv->complete && !inv->count && !children.attached);
+		CHECK(!host.allocations && !bus.primary && !bus.event_id);
+		CHECK(strcmp(host.control.trace, "Q") == 0);
+	} else if (scenario == FULL) {
+		CHECK(inv->complete && inv->count == 2047 && !inv->subchannels);
+		CHECK(inv->child[2046].id == 2047 && !children.attached && !host.allocations);
+	} else if (scenario == EMPTY || fault == NO_PRIMARY) {
+		CHECK(inv->complete && inv->count == (scenario == EMPTY ? 0 : 2));
+		CHECK(!children.attached && !host.allocations && !bus.primary);
+		CHECK(vms_children_attach(&children, &t) == EBUSY);
+	} else {
+		struct storvsc_softc *stor = &children.storage;
+		struct vmbus_channel again = { 0 };
+
+		CHECK(inv->complete && inv->count == 3 && inv->subchannels == 1);
+		CHECK(inv->child[0].id == RELID - 2 && inv->child[1].id == RELID);
+		CHECK(inv->child[2].id == RELID + 1 && inv->child[2].instance.hv_guid[0] == 0x5b);
+		CHECK(children.attached == &inv->child[1]);
+		CHECK(!memcmp(&children.attached->type, &storage, sizeof(storage)));
+		CHECK(stor->hs_chan == bus.primary && stor->hs_wait_arg == bus.primary);
+		CHECK(stor->hs_wait == vmbus_transport_wait && bus.event_id == RELID);
+		CHECK(stor->vmstor_proto_version == 0x0600 && stor->hs_props.port == 42);
+		CHECK(vms_children_attach(&children, &t) == EBUSY);
+		CHECK(vmbus_scan(&bus, &storage, &again) == EBUSY);
+		CHECK(!strcmp(host.control.trace, "QGSSSSO"));
+		host.control.fault = FAIL_CLOSE;
+		CHECK(vms_children_detach(&children) == EISCONN);
+		CHECK(!children.attached && children.channel.ch_opened && !host.frees);
+		CHECK(vmbus_transport_disconnect(&bus) == EBUSY);
+		host.control.fault = OK;
+	}
+	CHECK(!vms_children_detach(&children) && !vms_children_detach(&children));
+	CHECK(!inv->complete && !inv->count && !bus.primary && !bus.event_id);
+	CHECK(!children.rings.vaddr && !children.storage.hs_chan);
+	CHECK(!vmbus_transport_disconnect(&bus));
+	child_test_stop(&t);
+}
+
+void
+test_vmbus_children(void)
+{
+	exercise(EMPTY, OK, 0);
+	exercise(FULL, OK, 0);
+	exercise(NORMAL, NO_PRIMARY, 0);
+	exercise(NORMAL, SCAN_TIMEOUT, ETIMEDOUT);
+	exercise(NORMAL, SHORT_OFFER, EIO);
+	exercise(NORMAL, BAD_ID, EINVAL);
+	exercise(REPEATED_ID, OK, EIO);
+	exercise(REPEATED_DEVICE, OK, EIO);
+	puts("PASS  empty and full inventories, unsupported children, duplicate and incomplete offers");
+	exercise(NO_MEMORY, OK, ENOMEM);
+	exercise(NORMAL, NEGATIVE_OPEN, ENXIO);
+	exercise(MULTIPLE, OK, 0);
+	puts("PASS  primary inventory, 128-frame StorVSC attach, VSTOR fallback and close retry");
+}

@@ -5,7 +5,8 @@ $ on warning then exit $status
 $ if f$search("[.tests]controller.dir") .eqs. "" then create/directory [.tests.controller]
 $ options = "/standard=relaxed/define=(VMBUS_KERNEL,VMBUS_PRIVATE_ISR)" + -
     "/assume=noclean_parameters/instruction=nofloat/pointer_size=32/names=shortened" + -
-    "/include=([.port.include],[.port.vmbus])"
+    "/include=([.port.include],[.port.vmbus],[.port.storvsc],[.tests]," + -
+    "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests.controller]vms_driver.obj -
     [.port.vmbus]vms_driver.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.controller]vms_controller.obj -
@@ -16,10 +17,43 @@ $ cc 'options' /object=[.tests.controller]vms_vector.obj -
     [.port.vmbus]vms_vector.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.controller]controller_test.obj -
     [.tests]controller_test.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.controller]vms_children.obj -
+    [.port.vmbus]vms_children.c
+$ cc 'options' /object=[.tests.controller]scsi_all.obj -
+    [.port.storvsc]scsi_all.c
+$ cc 'options' /object=[.tests.controller]hv_storvsc_drv_freebsd.obj -
+    [.port.storvsc]hv_storvsc_drv_freebsd.c
+$ cc 'options' /object=[.tests.controller]channel_peer.obj -
+    [.tests]channel_peer.c
+$ cc 'options' /object=[.tests.controller]child_test.obj -
+    [.tests]child_test.c
+$ cc 'options' /object=[.tests.controller]vmbus.obj -
+    [.port.vmbus]vmbus.c
+$ cc 'options' /object=[.tests.controller]vmbus_chan.obj -
+    [.port.vmbus]vmbus_chan.c
+$ cc 'options' /object=[.tests.controller]vmbus_br.obj -
+    [.port.vmbus]vmbus_br.c
+$ cc 'options' /object=[.tests.controller]vmbus_intr.obj -
+    [.port.vmbus]vmbus_intr.c
+$ cc 'options' /object=[.tests.controller]vmbus_transport.obj -
+    [.port.vmbus]vmbus_transport.c
+$ cc 'options' /object=[.tests.controller]hyperv_busdma.obj -
+    [.port.vmbus]hyperv_busdma.c
 $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]controller_test.map/full -
     [.tests.controller]controller_test.obj,[.tests.controller]vms_driver.obj, -
     [.tests.controller]vms_controller.obj,[.tests.controller]vms_dispatch.obj, -
     [.tests.controller]vms_vector.obj, -
+    [.tests.controller]vms_children.obj, -
+    [.tests.controller]scsi_all.obj, -
+    [.tests.controller]hv_storvsc_drv_freebsd.obj, -
+    [.tests.controller]channel_peer.obj, -
+    [.tests.controller]child_test.obj, -
+    [.tests.controller]vmbus.obj, -
+    [.tests.controller]vmbus_chan.obj, -
+    [.tests.controller]vmbus_br.obj, -
+    [.tests.controller]vmbus_intr.obj, -
+    [.tests.controller]vmbus_transport.obj, -
+    [.tests.controller]hyperv_busdma.obj, -
     sys$library:vms$volatile_private_interfaces.olb/include=(driver_tables,driver_table_init,bugcheck_codes)
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_discover 1

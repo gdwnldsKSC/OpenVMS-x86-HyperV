@@ -72,7 +72,7 @@ post_message(void *arg, const void *data, size_t length)
 		CHECK(length == 148 && host->sent == host->pages);
 		CHECK(word(p + 8) == RELID && word(p + 12) == RELID);
 		CHECK(word(p + 16) == host->handle && word(p + 20) == host->vp);
-		CHECK(word(p + 24) == TX_PAGES);
+		CHECK(word(p + 24) == (host->tx_pages ? host->tx_pages : TX_PAGES));
 		CHECK(memcmp(p + 28, host->open_data, sizeof(host->open_data)) == 0);
 		host->reply = 6;
 		return 0;
@@ -131,9 +131,10 @@ receive_message(void *arg, struct vmbus_message *msg)
 		msg->msg_dsize = fault == SHORT_OFFER ? 195 : 196;
 		if (host->offer != 1 && fault != NO_PRIMARY)
 			memcpy(p + 8, &storage, 16);
-		p[24] = 0x5a;
+		p[24] = host->offer == 1 ? 0x59 : 0x5a;
 		p[180] = (host->offer == 2);
-		put(p + 184, fault == BAD_ID ? 2048 : RELID);
+		put(p + 184, fault == BAD_ID && host->offer == 3 ?
+		    2048 : RELID - 3 + host->offer);
 		put(p + 192, 0x123);
 		return 0;
 	case 10:

@@ -194,25 +194,50 @@ vmbus_req_channels(struct vmbus_softc *sc)
 	return error;
 }
 
-/*
- * The test has one primary client. Drain the scan before committing a
- * channel, so a partial set of offers cannot be mistaken for success.
- */
+/* As in FreeBSD's vmbus_chan_add, the type and instance GUID together
+ * name a device. Subchannels share that key but are not new children. */
+static int
+record_primary(struct vmbus_inventory *inv, unsigned n,
+    const struct vmbus_chanmsg_choffer *offer)
+{
+	struct vmbus_child *child;
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		child = &inv->child[i];
+		if (memcmp(&child->type, &offer->chm_chtype, sizeof(child->type)) == 0 &&
+		    memcmp(&child->instance, &offer->chm_chinst, sizeof(child->instance)) == 0)
+			return (EIO);
+	}
+	child = &inv->child[n];
+	child->type = offer->chm_chtype;
+	child->instance = offer->chm_chinst;
+	child->id = offer->chm_chanid;
+	return (0);
+}
+
+/* Drain the offer stream before publishing an inventory or binding any
+ * channel. There is at most one offer for each nonzero channel ID. */
 int
-vmbus_scan(struct vmbus_softc *sc, const struct hyperv_guid *type,
-    struct vmbus_channel *chan)
+vmbus_enumerate(struct vmbus_softc *sc, const struct hyperv_guid *type,
+    struct vmbus_channel *chan, struct vmbus_inventory *inv)
 {
 	struct vmbus_message msg, selected;
 	const struct vmbus_chanmsg_hdr *hdr;
 	const struct vmbus_chanmsg_choffer *offer;
-	unsigned count;
-	int error;
+	uint32_t seen[VMBUS_CHAN_MAX / 32] = { 0 };
+	unsigned count, id, n = 0;
+	int error, invalid = 0;
 
 	if (sc == NULL || sc->post == NULL || sc->receive == NULL ||
 	    type == NULL || chan == NULL)
 		return (EINVAL);
-	if (chan->ch_vmbus != NULL || sc->pending.bus != NULL)
+	if (chan->ch_vmbus != NULL || sc->pending.bus != NULL || sc->primary != NULL)
 		return (EBUSY);
+	if (inv != NULL) {
+		inv->complete = false;
+		inv->count = inv->subchannels = 0;
+	}
 	if (sc->vmbus_gpadl == 0)
 		sc->vmbus_gpadl = VMBUS_GPADL_START;
 
@@ -229,17 +254,56 @@ vmbus_scan(struct vmbus_softc *sc, const struct hyperv_guid *type,
 		if (hdr->chm_type == VMBUS_CHANMSG_TYPE_CHOFFER_DONE) {
 			if (msg.msg_dsize != sizeof(*hdr))
 				return (EIO);
-			if (selected.msg_dsize == 0)
-				return (ENOENT);
-			return vmbus_chan_msgproc_choffer(sc, &selected, chan);
+			if (invalid)
+				return (invalid);
+			if (selected.msg_dsize != 0) {
+				error = vmbus_chan_msgproc_choffer(sc, &selected, chan);
+				if (error)
+					return (error);
+			}
+			if (inv != NULL) {
+				inv->count = n;
+				inv->subchannels = count - n;
+				inv->complete = true;
+			}
+			return (selected.msg_dsize ? 0 : ENOENT);
 		}
-		if (hdr->chm_type != VMBUS_CHANMSG_TYPE_CHOFFER ||
-		    msg.msg_dsize != sizeof(*offer))
+		if (hdr->chm_type != VMBUS_CHANMSG_TYPE_CHOFFER)
 			return (EIO);
+		/* A malformed offer can still have valid offers queued behind
+		 * it. Consume those before UNLOAD, without reading missing data. */
+		if (msg.msg_dsize != sizeof(*offer))
+			invalid = EIO;
+		if (invalid)
+			continue;
 		offer = (const struct vmbus_chanmsg_choffer *)msg.msg_data;
-		if (offer->chm_subidx == 0 && selected.msg_dsize == 0 &&
+		id = offer->chm_chanid;
+		if (id == 0 || id >= VMBUS_CHAN_MAX ||
+		    ((offer->chm_flags1 & VMBUS_CHOFFER_FLAG1_HASMNF) &&
+		    offer->chm_montrig >= VMBUS_MONTRIGS_MAX * VMBUS_MONTRIG_LEN)) {
+			invalid = EINVAL;
+			continue;
+		}
+		if (seen[id / 32] & (1U << (id % 32))) {
+			invalid = EIO;
+			continue;
+		}
+		seen[id / 32] |= 1U << (id % 32);
+		if (offer->chm_subidx != 0)
+			continue;
+		if (inv != NULL)
+			invalid = record_primary(inv, n, offer);
+		n++;
+		if (selected.msg_dsize == 0 &&
 		    memcmp(&offer->chm_chtype, type, sizeof(*type)) == 0)
 			selected = msg;
 	}
 	return (EIO);
+}
+
+int
+vmbus_scan(struct vmbus_softc *sc, const struct hyperv_guid *type,
+    struct vmbus_channel *chan)
+{
+	return (vmbus_enumerate(sc, type, chan, NULL));
 }

@@ -38,6 +38,12 @@ $ cc 'options' /object=[.tests.driver]hyperv_x86.obj -
     [.port.vmbus]hyperv_x86.c
 $ cc 'options' /object=[.tests.driver]vmbus_platform.obj -
     [.port.vmbus]vmbus_platform.c
+$ cc 'options' /object=[.tests.driver]vms_children.obj -
+    [.port.vmbus]vms_children.c
+$ cc 'options' /object=[.tests.driver]scsi_all.obj -
+    [.port.storvsc]scsi_all.c
+$ cc 'options' /object=[.tests.driver]hv_storvsc_drv_freebsd.obj -
+    [.port.storvsc]hv_storvsc_drv_freebsd.c
 $ clang := $sys$system:clang
 $ clang -c -mno-red-zone -o [.tests.driver]hv_x86.obj [.port.vmbus]hv_x86.c
 $! Direct 32-bit entries avoid P2 procedure trampolines in DEFAULT_CLUSTER.
@@ -49,6 +55,7 @@ $! Verify the direct procedure values used by the executive, writable
 $! resident tables and state, and the isolated 8 KiB executable page.
 $ code = "|DRIVER$INIT_TABLES|HV_STRUCTURE|HV_REINIT|HV_CTRLINIT|HV_UNITINIT|HV_START|" + -
     "HV_DISCOVER|VMS_VECTOR_ALLOC|VMS_IRQ_DISPATCH|VMBUS_HANDLE_INTR|HV_VMBUS_CALL|" + -
+    "VMBUS_ENUMERATE|VMS_CHILDREN_ATTACH|VMS_CHILDREN_DETACH|HV_STORVSC_CONNECT_VSP|" + -
     "VMBUS_DMA_ALLOC|VMBUS_VMS_START|VMBUS_TRANSPORT_CONNECT|VMBUS_TRANSPORT_DISCONNECT|"
 $ data = "|DRIVER$DPT|DRIVER$DDT|DRIVER$FDT|HV_CONTROLLER|"
 $ clow = 0

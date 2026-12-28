@@ -244,12 +244,14 @@ test_mapping(void)
 	    t.input.page_count != 1 || t.shared.page_count != 1 ||
 	    t.mnf1.page_count != 1 || t.mnf2.page_count != 1)
 		goto done;
-	if (hyperv_dma_alloc(&ring, 4 * VMBUS_PAGE_SIZE) != 0)
+	/* The automatic StorVSC attachment uses 64 frames in each direction. */
+	if (hyperv_dma_alloc(&ring, 128 * VMBUS_PAGE_SIZE) != 0)
 		goto done;
-	if (hyperv_dma_rings(&ring, 2 * VMBUS_PAGE_SIZE, &br) != 0 ||
-	    br.cbr_page_count != 4 || br.cbr_paddr != (br.cbr_pages[0] << 12))
+	if (hyperv_dma_rings(&ring, 64 * VMBUS_PAGE_SIZE, &br) != 0 ||
+	    br.cbr_txsz != 64 * VMBUS_PAGE_SIZE || br.cbr_rxsz != br.cbr_txsz ||
+	    br.cbr_page_count != 128 || br.cbr_paddr != (br.cbr_pages[0] << 12))
 		goto done;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < br.cbr_page_count; i++) {
 		volatile uint8_t *p = (uint8_t *)br.cbr + i * VMBUS_PAGE_SIZE;
 
 		if (*p != 0)
@@ -312,6 +314,7 @@ main(void)
 	}
 	puts("PASS  live DIDT layout, private vector grants, conflicts and reuse");
 	puts("PASS  CRB dispatch, route ownership, interrupt drain and rebind");
+	puts("PASS  StorVSC ring mapping with 128 distinct nonpaged frames");
 	puts("PASS  CPU-bound kernel IOBD mapping, SINT2 loopback and release");
 	return (EXIT_SUCCESS);
 }

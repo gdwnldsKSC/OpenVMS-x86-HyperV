@@ -79,6 +79,23 @@ struct vmbus_channel {
 	unsigned			tx_events, rx_events;
 };
 
+/* One child per primary offer, identified by class and instance together.
+ * Keep the inventory off the driver stack. Channel zero is reserved. */
+struct vmbus_child {
+	struct hyperv_guid type, instance;
+	uint32_t id;
+};
+
+struct vmbus_inventory {
+	unsigned count, subchannels;
+	bool complete;
+	struct vmbus_child child[VMBUS_CHAN_MAX - 1];
+};
+
+/* Enumerate all devices and select the first requested primary. ENOENT
+ * with complete set is a successful scan without a matching driver. */
+int vmbus_enumerate(struct vmbus_softc *, const struct hyperv_guid *,
+    struct vmbus_channel *, struct vmbus_inventory *);
 int vmbus_scan(struct vmbus_softc *, const struct hyperv_guid *,
     struct vmbus_channel *);
 int vmbus_chan_msgproc_choffer(struct vmbus_softc *,

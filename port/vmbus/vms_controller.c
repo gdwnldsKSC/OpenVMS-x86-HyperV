@@ -4,6 +4,7 @@
 
 /* Single XBUS controller, permanently resident once connected. */
 #include "vms_controller.h"
+#include "vms_children.h"
 #include <adpdef.h>
 #include <busdef.h>
 #include <dcdef.h>
@@ -34,6 +35,7 @@ struct hv_controller {
 	struct vmbus_platform platform;
 	struct vmbus_transport transport;
 	struct vmbus_softc bus;
+	struct vms_children children;
 	DDB *ddb;
 	UCB *unit;
 	FKB fork;
@@ -135,6 +137,8 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 static int
 rollback(struct hv_controller *sc)
 {
+	if (vms_children_detach(&sc->children))
+		return (EISCONN);
 	if (sc->transport.owner != NULL && vmbus_transport_disconnect(&sc->bus))
 		return (EISCONN);
 	if (sc->platform.transport != NULL && vmbus_platform_stop(&sc->platform))
@@ -174,6 +178,13 @@ attach(struct hv_controller *sc)
 	    &sc->irq, 0);
 	if (!error)
 		error = vmbus_transport_connect(&sc->bus, &sc->transport);
+	if (!error) {
+		error = vms_children_attach(&sc->children, &sc->transport);
+		/* A failed channel teardown already tried to close the mapping.
+		 * Retry from rollback on the next VP 0 initialization. */
+		if (error == EISCONN)
+			return (error);
+	}
 	if (error && rollback(sc))
 		return (EISCONN);
 	return (error);

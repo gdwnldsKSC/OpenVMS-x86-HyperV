@@ -50,7 +50,12 @@ static ADP adapter;
 static FKB *pending;
 static bool hyperv;
 static unsigned requests, queued, vp, reads;
-static unsigned allocations, starts, contacts, unloads, stops, frees;
+static unsigned allocations, starts, stops, frees;
+
+void test_vmbus_children(void);
+void child_test_start(struct vmbus_transport *, unsigned);
+void child_test_stop(struct vmbus_transport *);
+void child_test_stage(unsigned);
 
 bool
 hyperv_identify(void)
@@ -118,8 +123,8 @@ vmbus_dma_alloc(struct vmbus_transport *t)
 int
 vmbus_dma_free(struct vmbus_transport *t)
 {
-	CHECK(t->owner == NULL && t->msg.vaddr == t && stops == starts);
-	t->msg.vaddr = NULL;
+	CHECK(t->owner == NULL && t->msg.vaddr && stops == starts);
+	memset(t, 0, sizeof(*t));
 	frees++;
 	return (0);
 }
@@ -133,7 +138,7 @@ vmbus_vms_start(struct vmbus_platform *p, struct vmbus_transport *t,
 	CHECK(irq == idb.idb$ps_auxstruc && ops == &irq->ops);
 	CHECK(p->transport == NULL && !guest_id && t->polls && t->msg.vaddr == t);
 	p->transport = t;
-	starts++;
+	child_test_start(t, ++starts);
 	return (0);
 }
 
@@ -141,30 +146,9 @@ int
 vmbus_platform_stop(struct vmbus_platform *p)
 {
 	CHECK(p->transport && !p->transport->owner);
+	child_test_stop(p->transport);
 	p->transport = NULL;
 	stops++;
-	return (0);
-}
-
-int
-vmbus_transport_connect(struct vmbus_softc *bus, struct vmbus_transport *t)
-{
-	CHECK(!bus->arg && !t->owner);
-	t->owner = bus;
-	bus->arg = t;
-	return (++contacts == 1 ? EISCONN : 0);
-}
-
-int
-vmbus_transport_disconnect(struct vmbus_softc *bus)
-{
-	struct vmbus_transport *t = bus->arg;
-
-	CHECK(t && t->owner == bus && !vp);
-	if (++unloads == 1)
-		return (EISCONN);
-	t->owner = NULL;
-	bus->arg = NULL;
 	return (0);
 }
 
@@ -175,6 +159,8 @@ main(void)
 	VEC *vec = (VEC *)&crb.crb$l_intd[0];
 	int status;
 
+	if (!discover)
+		test_vmbus_children();
 	status = driver$init_tables();
 	if (!(status & 1))
 		fprintf(stderr, "Table initialization status %08x\n", status);
@@ -276,20 +262,26 @@ main(void)
 	vp = 0;
 	CHECK(UNIT());
 	run_fork();
-	CHECK(contacts == 1 && unloads == 1 && !stops && !frees);
+	CHECK(starts == 1 && !stops && !frees);
 	CHECK(UNIT());
 	vp = 1;
 	run_fork();
-	CHECK(unloads == 1 && !stops && !frees);
+	CHECK(starts == 1 && !stops && !frees);
+	child_test_stage(1);
 	vp = 0;
 	CHECK(UNIT());
 	run_fork();
-	CHECK(contacts == 2 && unloads == 2 && stops == 1 && frees == 1);
+	CHECK(starts == 2 && stops == 1 && frees == 1);
+	child_test_stage(2);
+	CHECK(UNIT());
+	run_fork();
+	CHECK(starts == 3 && stops == 2 && frees == 2);
+	child_test_stage(3);
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
-	CHECK(requests == discover && starts == 2 && allocations == 2);
+	CHECK(requests == discover && starts == 3 && allocations == 3);
 	slot.didt$l_vec = 0;
 	CHECK(!CTRL() && !UNIT());
-	printf("PASS  %s vector, driver tables, XBUS checks, fork and contact retry\n",
+	printf("PASS  %s vector, driver tables, fork, contact and StorVSC retry\n",
 	    discover ? "preallocated" : "XBUS-assigned");
 	return (EXIT_SUCCESS);
 }
