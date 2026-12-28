@@ -8,6 +8,12 @@ $ options = "/standard=relaxed/define=VMBUS_USER_TEST" + -
 $ cc 'options' /object=[.tests]vmbus_br.obj [.port.vmbus]vmbus_br.c
 $ cc 'options' /object=[.tests]vmbus.obj [.port.vmbus]vmbus.c
 $ cc 'options' /object=[.tests]vmbus_chan.obj [.port.vmbus]vmbus_chan.c
+$ cc 'options' /object=[.tests]vmbus_transport.obj [.port.vmbus]vmbus_transport.c
+$ cc 'options' /object=[.tests]hyperv_machdep.obj [.port.vmbus]hyperv_machdep.c
+$ cc 'options' /object=[.tests]hyperv_busdma.obj [.port.vmbus]hyperv_busdma.c
+$ cc 'options' /object=[.tests]dma_test.obj [.tests]dma_test.c
+$ cc 'options' /object=[.tests]transport_test.obj [.tests]transport_test.c
+$ cc 'options' /object=[.tests]synic_test.obj [.tests]synic_test.c
 $ cc 'options' /object=[.tests]scsi_all.obj [.port.storvsc]scsi_all.c
 $ cc 'options' /object=[.tests]hv_storvsc_drv_freebsd.obj -
     [.port.storvsc]hv_storvsc_drv_freebsd.c
@@ -20,11 +26,19 @@ $ link/executable=[.tests]ring_test.exe -
 $ link/executable=[.tests]channel_test.exe -
     [.tests]channel_test.obj,[.tests]channel_peer.obj, -
     [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+$ link/executable=[.tests]dma_test.exe [.tests]dma_test.obj,[.tests]hyperv_busdma.obj
+$ link/executable=[.tests]synic_test.exe [.tests]synic_test.obj,[.tests]hyperv_machdep.obj
+$ link/executable=[.tests]transport_test.exe -
+    [.tests]transport_test.obj,[.tests]channel_peer.obj,[.tests]vmbus_transport.obj, -
+    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]storvsc_test.exe -
-    [.tests]storvsc_test.obj,[.tests]channel_peer.obj, -
+    [.tests]storvsc_test.obj,[.tests]channel_peer.obj,[.tests]hyperv_busdma.obj, -
     [.tests]hv_storvsc_drv_freebsd.obj,[.tests]scsi_all.obj, -
     [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ run [.tests]ring_test.exe
 $ run [.tests]channel_test.exe
+$ run [.tests]dma_test.exe
+$ run [.tests]synic_test.exe
+$ run [.tests]transport_test.exe
 $ run [.tests]storvsc_test.exe
 $ exit $status

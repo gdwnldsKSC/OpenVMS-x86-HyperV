@@ -31,6 +31,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define VMBUS_VERSION_WIN8_1		((3 << 16) | (0))
+#define VMBUS_VERSION_WIN10		((4 << 16) | (0))
+
 /* Physical addresses in channel messages are always 64 bits. */
 typedef uint64_t bus_addr_t;
 
@@ -72,14 +75,16 @@ struct vmbus_chan_br {
 	bus_addr_t	cbr_paddr;
 	int		cbr_txsz;
 	int		cbr_rxsz;
+	const uint64_t	*cbr_pages;	/* NULL for physically contiguous rings */
+	uint32_t	cbr_page_count;
 };
 
 struct vmbus_channel;
 typedef void	(*vmbus_chan_callback_t)(struct vmbus_channel *, void *);
 typedef int	(*vmbus_br_copy_callback_t)(void *, int, void *);
 
-/* Caller supplies contiguous 4 KiB frames. On EISCONN keep the memory
- * reserved and retry close_direct until the disconnect is acknowledged. */
+/* Zero before use. Supply the first GPA and optionally all 4 KiB PFNs.
+ * On EISCONN retain the memory and retry close_direct until acknowledged. */
 int		vmbus_chan_open_br(struct vmbus_channel *chan,
 		    const struct vmbus_chan_br *cbr, const void *udata,
 		    int udlen, vmbus_chan_callback_t cb, void *cbarg);

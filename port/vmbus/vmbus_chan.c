@@ -28,17 +28,65 @@
 
 /* OpenVMS subset. Caller-owned rings and serialized channel messages. */
 #include <limits.h>
-#include "loopback.h"
+#include "vmbus_chanvar.h"
+
+#ifdef VMBUS_USER_TEST
+#include <stdio.h>
+#define vmbus_chan_printf(c, ...) fprintf(stderr, __VA_ARGS__)
+#define __predict_false(condition) (condition)
+#endif
+
+static __inline void
+vmbus_chan_signal(struct vmbus_channel *chan)
+{
+	struct vmbus_softc *sc = chan->ch_vmbus;
+
+	if (sc != NULL && sc->signal != NULL)
+		sc->signal(chan);
+}
+
+static __inline void
+vmbus_chan_signal_tx(struct vmbus_channel *chan)
+{
+	chan->tx_events++;
+	vmbus_chan_signal(chan);
+}
+
+static __inline void
+vmbus_chan_signal_rx(struct vmbus_channel *chan)
+{
+	chan->rx_events++;
+	vmbus_chan_signal(chan);
+}
 
 /* Reject invalid ranges before clearing the caller's memory. */
 static bool
-vmbus_valid_range(bus_addr_t paddr, int size)
+vmbus_valid_range(const struct vmbus_chan_br *cbr, int size)
 {
-	return (paddr <= UINT64_MAX - (size - 1) &&
-	    (size >> VMBUS_PAGE_SHIFT) <=
-	    (UINT16_MAX - offsetof(struct vmbus_gpa_range, gpa_page)) /
-	    sizeof(uint64_t));
+	const uint64_t *pages = cbr->cbr_pages;
+	unsigned i, j, count = size >> VMBUS_PAGE_SHIFT;
+
+	if (count > (UINT16_MAX - offsetof(struct vmbus_gpa_range, gpa_page)) /
+	    sizeof(uint64_t))
+		return (false);
+	if (pages == NULL)
+		return (cbr->cbr_page_count == 0 &&
+		    cbr->cbr_paddr <= UINT64_MAX - (size - 1));
+	if (cbr->cbr_page_count != count ||
+	    pages[0] != (cbr->cbr_paddr >> VMBUS_PAGE_SHIFT))
+		return (false);
+	for (i = 0; i < count; i++) {
+		if (pages[i] > (UINT64_MAX >> VMBUS_PAGE_SHIFT))
+			return (false);
+		for (j = 0; j < i; j++)
+			if (pages[j] == pages[i])
+				return (false);
+	}
+	return (true);
 }
+
+static int vmbus_chan_gpadl_map(struct vmbus_channel *, bus_addr_t,
+    const uint64_t *, int, uint32_t *);
 
 int
 vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
@@ -54,6 +102,9 @@ vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
 
 	if (sc == NULL || cbr == NULL || udlen < 0 ||
 	    (udlen != 0 && udata == NULL))
+		return (EINVAL);
+	/* The single-VP transport owns only the SynIC pages for VP 0. */
+	if (sc->primary == chan && chan->ch_vcpuid != 0)
 		return (EINVAL);
 	/* Check ownership before zeroing even one byte of a live ring. */
 	if (chan->ch_opened || chan->ch_bufring_gpadl != 0)
@@ -71,7 +122,7 @@ vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
 	    txbr_size < 2 * (int)VMBUS_PAGE_SIZE || rxbr_size < 2 * (int)VMBUS_PAGE_SIZE ||
 	    ((txbr_size | rxbr_size | cbr->cbr_paddr) & VMBUS_PAGE_MASK) != 0 ||
 	    txbr_size > INT_MAX - rxbr_size ||
-	    !vmbus_valid_range(cbr->cbr_paddr, txbr_size + rxbr_size))
+	    !vmbus_valid_range(cbr, txbr_size + rxbr_size))
 		return (EINVAL);
 
 	/*
@@ -90,7 +141,7 @@ vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
 	/*
 	 * Connect the bufrings, both RX and TX, to this channel.
 	 */
-	error = vmbus_chan_gpadl_connect(chan, cbr->cbr_paddr,
+	error = vmbus_chan_gpadl_map(chan, cbr->cbr_paddr, cbr->cbr_pages,
 	    txbr_size + rxbr_size, &chan->ch_bufring_gpadl);
 	if (error) {
 		vmbus_chan_printf(chan,
@@ -159,6 +210,14 @@ int
 vmbus_chan_gpadl_connect(struct vmbus_channel *chan, bus_addr_t paddr,
     int size, uint32_t *gpadl0)
 {
+	return (vmbus_chan_gpadl_map(chan, paddr, NULL, size, gpadl0));
+}
+
+/* The list, when present, has already been checked by open_br. */
+static int
+vmbus_chan_gpadl_map(struct vmbus_channel *chan, bus_addr_t paddr,
+    const uint64_t *pages, int size, uint32_t *gpadl0)
+{
 	struct vmbus_softc *sc = chan->ch_vmbus;
 	struct vmbus_msghc *mh;
 	struct vmbus_chanmsg_gpadl_conn *req;
@@ -170,7 +229,7 @@ vmbus_chan_gpadl_connect(struct vmbus_channel *chan, bus_addr_t paddr,
 
 	if (sc == NULL || gpadl0 == NULL || *gpadl0 != 0 || size <= 0 ||
 	    ((size | paddr) & VMBUS_PAGE_MASK) != 0 ||
-	    paddr > UINT64_MAX - (size - 1))
+	    (pages == NULL && paddr > UINT64_MAX - (size - 1)))
 		return (EINVAL);
 
 	page_count = size >> VMBUS_PAGE_SHIFT;
@@ -224,7 +283,7 @@ vmbus_chan_gpadl_connect(struct vmbus_channel *chan, bus_addr_t paddr,
 	req->chm_range.gpa_len = size;
 	req->chm_range.gpa_ofs = 0;
 	for (i = 0; i < cnt; ++i)
-		req->chm_range.gpa_page[i] = page_id++;
+		req->chm_range.gpa_page[i] = pages ? *pages++ : page_id++;
 
 	error = vmbus_msghc_exec(sc, mh);
 	if (error) {
@@ -252,7 +311,7 @@ vmbus_chan_gpadl_connect(struct vmbus_channel *chan, bus_addr_t paddr,
 		subreq->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_GPADL_SUBCONN;
 		subreq->chm_gpadl = gpadl;
 		for (i = 0; i < cnt; ++i)
-			subreq->chm_gpa_page[i] = page_id++;
+			subreq->chm_gpa_page[i] = pages ? *pages++ : page_id++;
 
 		error = vmbus_msghc_exec_noresult(mh);
 		if (error)
@@ -533,9 +592,14 @@ vmbus_chan_msgproc_choffer(struct vmbus_softc *sc,
 	    offer->chm_chanid == 0 || offer->chm_chanid >= VMBUS_CHAN_MAX ||
 	    offer->chm_subidx != 0)
 		return (EINVAL);
-	if (chan->ch_vmbus != NULL)
+	if ((offer->chm_flags1 & VMBUS_CHOFFER_FLAG1_HASMNF) &&
+	    offer->chm_montrig >= VMBUS_MONTRIGS_MAX * VMBUS_MONTRIG_LEN)
+		return (EINVAL);
+	if (chan->ch_vmbus != NULL || sc->primary != NULL)
 		return (EBUSY);
 
+	if (sc->signal != NULL)
+		sc->primary = chan;
 	chan->ch_vmbus = sc;
 	vmbus_rxbr_init(&chan->ch_rxbr);
 	vmbus_txbr_init(&chan->ch_txbr);
@@ -544,6 +608,8 @@ vmbus_chan_msgproc_choffer(struct vmbus_softc *sc,
 	chan->ch_guid_type = offer->chm_chtype;
 	chan->ch_guid_inst = offer->chm_chinst;
 	chan->ch_connid = offer->chm_connid;
+	chan->ch_has_mnf = (offer->chm_flags1 & VMBUS_CHOFFER_FLAG1_HASMNF) != 0;
+	chan->ch_montrig = offer->chm_montrig;
 	return (0);
 }
 
@@ -552,6 +618,8 @@ vmbus_chan_free(struct vmbus_channel *chan)
 {
 	if (chan->ch_opened || chan->ch_bufring_gpadl != 0)
 		return (EBUSY);
+	if (chan->ch_vmbus != NULL && chan->ch_vmbus->primary == chan)
+		chan->ch_vmbus->primary = NULL;
 	vmbus_rxbr_deinit(&chan->ch_rxbr);
 	vmbus_txbr_deinit(&chan->ch_txbr);
 	memset(chan, 0, sizeof(*chan));

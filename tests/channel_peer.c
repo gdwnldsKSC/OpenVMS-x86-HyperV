@@ -45,7 +45,7 @@ post_message(void *arg, const void *data, size_t length)
 		host->reply = 1;
 		host->offer = 0;
 		return 0;
-	case 8: /* one contiguous range */
+	case 8: /* one GPA range, ordered by ring offset */
 		host->trace[step] = 'G';
 		CHECK(length >= 28 && word(p + 8) == RELID);
 		host->handle = word(p + 12);
@@ -71,7 +71,7 @@ post_message(void *arg, const void *data, size_t length)
 		host->trace[step] = 'O';
 		CHECK(length == 148 && host->sent == host->pages);
 		CHECK(word(p + 8) == RELID && word(p + 12) == RELID);
-		CHECK(word(p + 16) == host->handle && word(p + 20) == VP);
+		CHECK(word(p + 16) == host->handle && word(p + 20) == host->vp);
 		CHECK(word(p + 24) == TX_PAGES);
 		CHECK(memcmp(p + 28, host->open_data, sizeof(host->open_data)) == 0);
 		host->reply = 6;
@@ -97,7 +97,7 @@ post_message(void *arg, const void *data, size_t length)
 	CHECK(n > 0 && length == n * 8);
 	for (i = 0; i < n; ++i) {
 		memcpy(&pfn, p + 8 * i, sizeof(pfn));
-		CHECK(pfn == base_pfn + host->sent);
+		CHECK(pfn == (host->pfns ? host->pfns[host->sent] : base_pfn + host->sent));
 		++host->sent;
 	}
 	if (host->sent == host->pages)

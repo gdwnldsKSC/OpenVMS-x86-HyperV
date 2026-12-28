@@ -27,7 +27,7 @@
  */
 
 /*
- * FreeBSD 14.3 vmbus.c, serialized OpenVMS user-mode binding.
+ * FreeBSD 14.3 vmbus.c, serialized OpenVMS binding.
  * The caller supplies a connected message transport. No hypercalls here.
  */
 #include "vmbus_chanvar.h"

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026, gdwnldsKSC
  *
- * OpenVMS user-mode bindings for the primary StorVSC channel.
+ * OpenVMS bindings for the primary StorVSC channel.
  */
 #ifndef VMS_STORVSC_H
 #define VMS_STORVSC_H

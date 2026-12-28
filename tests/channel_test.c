@@ -45,17 +45,20 @@ exchange(struct vmbus_channel *ch, const struct vmbus_chan_br *rings)
 }
 
 static void
-exercise(unsigned pages, enum fault fault, int expected, const char *trace)
+exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
+    int expected, const char *trace)
 {
 	struct vmbus_softc sc = { 0 };
 	struct vmbus_channel ch = { 0 };
-	struct vmbus_chan_br rings;
+	struct vmbus_chan_br rings = { 0 };
 	struct peer host = { 0 };
 	uint8_t *buf;
 	int error;
 
 	host.fault = fault;
+	host.vp = VP;
 	host.pages = pages;
+	host.pfns = pfns;
 	memcpy(host.open_data, user_data, sizeof(user_data));
 	sc.arg = &host;
 	sc.post = post_message;
@@ -75,13 +78,17 @@ exercise(unsigned pages, enum fault fault, int expected, const char *trace)
 	CHECK(buf != NULL);
 	memset(buf, 0xa5, pages * FRAME);
 	rings.cbr = buf;
-	rings.cbr_paddr = base_pfn * FRAME;
+	rings.cbr_paddr = (pfns ? pfns[0] : base_pfn) * FRAME;
+	rings.cbr_pages = pfns;
+	rings.cbr_page_count = pfns ? pages : 0;
 	rings.cbr_txsz = TX_PAGES * FRAME;
 	rings.cbr_rxsz = (pages - TX_PAGES) * FRAME;
 
 	if (fault == OK && pages == 4) {
 		struct vmbus_chan_br invalid = rings;
 		uint32_t handle = 0;
+		uint64_t frames[4];
+		unsigned i;
 
 		invalid.cbr_paddr++;
 		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
@@ -95,6 +102,30 @@ exercise(unsigned pages, enum fault fault, int expected, const char *trace)
 		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
 		CHECK(vmbus_chan_open_br(&ch, &rings, NULL, 1, NULL, NULL) == EINVAL);
 		CHECK(vmbus_chan_open_br(&ch, &rings, NULL, -1, NULL, NULL) == EINVAL);
+
+		/* Invalid page lists must leave both rings and the host untouched. */
+		for (i = 0; i < pages; i++)
+			frames[i] = base_pfn + 3 * i;
+		invalid = rings;
+		invalid.cbr_page_count = pages;
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		invalid.cbr_pages = frames;
+		invalid.cbr_page_count = 0;
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		invalid.cbr_page_count = pages - 1;
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		invalid.cbr_page_count = pages + 1;
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		invalid.cbr_page_count = pages;
+		invalid.cbr_paddr += FRAME;
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		invalid.cbr_paddr = rings.cbr_paddr;
+		frames[3] = (UINT64_MAX >> 12) + 1;
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		frames[3] = frames[1];
+		CHECK(vmbus_chan_open_br(&ch, &invalid, NULL, 0, NULL, NULL) == EINVAL);
+		for (i = 0; i < pages * FRAME; i++)
+			CHECK(buf[i] == 0xa5);
 		puts("Checking oversized GPADL rejection. A size diagnostic is expected.");
 		CHECK(vmbus_chan_gpadl_connect(&ch, 0, 8191 * FRAME, &handle) == EOPNOTSUPP);
 		CHECK(buf[0] == 0xa5 && handle == 0 && strcmp(host.trace, "Q") == 0);
@@ -139,9 +170,18 @@ exercise(unsigned pages, enum fault fault, int expected, const char *trace)
 	free(buf);
 }
 
+static void
+exercise(unsigned pages, enum fault fault, int expected, const char *trace)
+{
+	exercise_map(pages, NULL, fault, expected, trace);
+}
+
 int
 main(void)
 {
+	uint64_t pfns[55];
+	unsigned i;
+
 	exercise(4, NO_PRIMARY, ENOENT, "Q");
 	exercise(4, SHORT_OFFER, EIO, "Q");
 	exercise(4, BAD_ID, EINVAL, "Q");
@@ -153,6 +193,10 @@ main(void)
 	exercise(27, OK, 0, "QGSOCD");
 	exercise(54, OK, 0, "QGSOCD");
 	exercise(55, OK, 0, "QGSSOCD");
+	/* Keep a non-monotonic order through the 26 + 28 + 1 page split. */
+	for (i = 0; i < 55; i++)
+		pfns[i] = base_pfn + 9 + 3 * ((19 * i) % 55);
+	exercise_map(55, pfns, OK, 0, "QGSSOCD");
 	puts("PASS  GPADL boundaries, 64-bit frames, two-ring exchange and close");
 
 	puts("Injecting channel failures. The following diagnostics are expected.");

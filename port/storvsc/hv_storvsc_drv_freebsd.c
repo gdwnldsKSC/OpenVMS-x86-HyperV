@@ -30,7 +30,7 @@
 
 /*
  * FreeBSD 14.3 hv_storvsc_drv_freebsd.c, primary channel and data-in requests.
- * OpenVMS supplies caller-owned rings and a synchronous wait in user mode.
+ * OpenVMS supplies caller-owned rings and a synchronous wait.
  */
 #include "storvsc.h"
 #include "scsi_all.h"

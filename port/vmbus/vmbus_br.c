@@ -26,7 +26,7 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* OpenVMS user-mode build. Omit the FreeBSD sysctl interface. */
+/* OpenVMS build. Omit the FreeBSD sysctl interface. */
 #include "vmbus_reg.h"
 #include "vmbus_brvar.h"
 

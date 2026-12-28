@@ -23,7 +23,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-/* FreeBSD vmbus_chanvar.h and vmbus_var.h, OpenVMS user-mode subset. */
+/* FreeBSD vmbus_chanvar.h and vmbus_var.h, OpenVMS primary channel. */
 #ifndef VMBUS_CHANVAR_H
 #define VMBUS_CHANVAR_H
 
@@ -51,6 +51,8 @@ struct vmbus_softc {
 	void *arg;
 	int (*post)(void *, const void *, size_t);
 	int (*receive)(void *, struct vmbus_message *);
+	void (*signal)(struct vmbus_channel *);
+	struct vmbus_channel *primary;
 	uint32_t vmbus_gpadl;
 	struct vmbus_msghc pending;
 };
@@ -68,6 +70,9 @@ struct vmbus_channel {
 	struct hyperv_guid		ch_guid_type;
 	struct hyperv_guid		ch_guid_inst;
 	uint32_t			ch_connid;
+	uint8_t				ch_montrig;
+	bool				ch_has_mnf;
+	int				ch_signal_error;
 	bool				ch_opened;
 	unsigned			tx_events, rx_events;
 };

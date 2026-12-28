@@ -1,0 +1,31 @@
+$! SPDX-License-Identifier: BSD-2-Clause
+$! Copyright (c) 2026, gdwnldsKSC
+$! Compile the kernel objects and link the fixed-input test. Does not run it.
+$ on warning then exit $status
+$ if f$search("[.tests]kernel.dir") .eqs. "" then create/directory [.tests.kernel]
+$ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + -
+    "/instruction=nofloat/pointer_size=32/names=shortened" + -
+    "/include=([.port.include],[.port.vmbus],[.port.storvsc]," + -
+    "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
+$ clang := $sys$system:clang
+$ clang -c -mno-red-zone -o [.tests.kernel]hv_x86.obj [.port.vmbus]hv_x86.c
+$ cc 'options' /object=[.tests.kernel]vms_busdma.obj -
+    [.port.vmbus]vms_busdma.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.kernel]hyperv_busdma.obj [.port.vmbus]hyperv_busdma.c
+$ cc 'options' /object=[.tests.kernel]hyperv_machdep.obj [.port.vmbus]hyperv_machdep.c
+$ cc 'options' /object=[.tests.kernel]vmbus_transport.obj [.port.vmbus]vmbus_transport.c
+$ cc 'options' /object=[.tests.kernel]vmbus_br.obj [.port.vmbus]vmbus_br.c
+$ cc 'options' /object=[.tests.kernel]vmbus.obj [.port.vmbus]vmbus.c
+$ cc 'options' /object=[.tests.kernel]vmbus_chan.obj [.port.vmbus]vmbus_chan.c
+$ cc 'options' /object=[.tests.kernel]scsi_all.obj [.port.storvsc]scsi_all.c
+$ cc 'options' /object=[.tests.kernel]hv_storvsc_drv_freebsd.obj -
+    [.port.storvsc]hv_storvsc_drv_freebsd.c
+$ cc 'options' /object=[.tests.kernel]kernel_test.obj [.tests]kernel_test.c
+$! Include all kernel objects to check cross-compiler and executive references.
+$ link/sysexe/executable=[.tests.kernel]kernel_test.exe -
+    [.tests.kernel]kernel_test.obj,[.tests.kernel]vms_busdma.obj, -
+    [.tests.kernel]hyperv_busdma.obj,[.tests.kernel]vmbus_transport.obj, -
+    [.tests.kernel]hyperv_machdep.obj,[.tests.kernel]hv_x86.obj, -
+    [.tests.kernel]vmbus.obj,[.tests.kernel]vmbus_br.obj,[.tests.kernel]vmbus_chan.obj, -
+    [.tests.kernel]scsi_all.obj,[.tests.kernel]hv_storvsc_drv_freebsd.obj
+$ exit $status

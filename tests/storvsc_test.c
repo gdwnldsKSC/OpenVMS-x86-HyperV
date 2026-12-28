@@ -6,6 +6,7 @@
  */
 #include "channel_peer.h"
 #include "storvsc.h"
+#include "hyperv_busdma.h"
 
 enum response {
 	ACCEPT, TEST_SCSI, REJECT_BEGIN, REJECT_PROPERTIES, REJECT_END, BAD_OPERATION,
@@ -314,19 +315,27 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 	struct storvsc_lun dev = { 42, 2, 5, 0 };
 	struct storvsc_io io = { 0 };
 	struct scsi_peer disk = { 0 };
+	struct hyperv_segment segs[FRAMES];
+	struct hyperv_dma dma = { 0 };
+	uint64_t pages[FRAMES];
+	uint8_t *allocation;
 	unsigned i;
 	uint64_t id;
 
 	disk.host = host;
-	disk.frames = malloc(FRAMES * FRAME);
-	CHECK(disk.frames != NULL);
-	for (i = 0; i < FRAMES; i++)
+	allocation = malloc((FRAMES + 1) * FRAME);
+	CHECK(allocation != NULL);
+	disk.frames = (uint8_t *)(((uintptr_t)allocation + FRAME - 1) &
+	    ~(uintptr_t)(FRAME - 1));
+	for (i = 0; i < FRAMES; i++) {
 		disk.pages[i] = ((uint64_t)1 << 34) + 7 * i;
-	io.data = disk.frames + OFFSET;
-	io.length = MAX_READ;
-	io.pages = disk.pages;
-	io.page_count = FRAMES;
-	io.offset = OFFSET;
+		segs[i].ds_addr = disk.pages[i] * FRAME;
+		segs[i].ds_len = FRAME;
+	}
+	CHECK(hyperv_dma_load(&dma, disk.frames, FRAMES * FRAME, segs,
+	    FRAMES, pages, FRAMES) == 0);
+	CHECK(hyperv_dma_io(&dma, OFFSET, MAX_READ, &io) == 0);
+	CHECK(io.offset == OFFSET && io.page_count == FRAMES);
 	sc->hs_wait = scsi_step;
 	sc->hs_wait_arg = &disk;
 
@@ -402,11 +411,11 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 	io.offset = FRAME;
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 16, 1) == EINVAL);
 	io.offset = OFFSET;
-	disk.pages[1] = disk.pages[0];
+	pages[1] = disk.pages[0];
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 16, 1) == EINVAL);
-	disk.pages[1] = UINT64_MAX;
+	pages[1] = UINT64_MAX;
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 16, 1) == EINVAL);
-	disk.pages[1] = disk.pages[0] + 7;
+	pages[1] = disk.pages[0] + 7;
 	CHECK(sc->hs_xactid == id && vmbus_rxbr_empty(&host->rx));
 
 	disk.lun = 1;
@@ -456,7 +465,7 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 	CHECK(!sc->hs_chan->ch_opened && sc->hs_chan->ch_bufring_gpadl == 0);
 	CHECK(sc->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION);
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 16, 1) == EINVAL);
-	free(disk.frames);
+	free(allocation);
 	sc->hs_wait = host_step;
 	sc->hs_wait_arg = host;
 }
@@ -473,6 +482,7 @@ exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
 	int error;
 
 	control.pages = 4;
+	control.vp = VP;
 	if (response == LOST_TEARDOWN)
 		control.fault = WRONG_DISCONNECT;
 	if (response == OPEN_FAILURE)

@@ -171,6 +171,7 @@ struct hyperv_guid {
 
 #define VMBUS_MSG_DSIZE_MAX		240
 #define VMBUS_MSG_SIZE			256
+#define VMBUS_MSGFLAG_PENDING		0x01
 
 struct vmbus_message {
 	uint32_t	msg_type;	/* HYPERV_MSGTYPE_ */
@@ -199,10 +200,35 @@ struct vmbus_message {
 #define VMBUS_CHANMSG_TYPE_GPADL_CONNRESP	10	/* RESP */
 #define VMBUS_CHANMSG_TYPE_GPADL_DISCONN	11	/* REQ */
 #define VMBUS_CHANMSG_TYPE_GPADL_DISCONNRESP	12	/* RESP */
+#define VMBUS_CHANMSG_TYPE_CONNECT		14	/* REQ */
+#define VMBUS_CHANMSG_TYPE_CONNECT_RESP		15	/* RESP */
+#define VMBUS_CHANMSG_TYPE_DISCONNECT		16	/* REQ */
+#define VMBUS_CHANMSG_TYPE_DISCONNECT_RESP	17	/* RESP */
 
 struct vmbus_chanmsg_hdr {
 	uint32_t	chm_type;	/* VMBUS_CHANMSG_TYPE_ */
 	uint32_t	chm_rsvd;
+};
+
+/* VMBUS_CHANMSG_TYPE_CONNECT */
+struct vmbus_chanmsg_connect {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_ver;
+	uint32_t	chm_rsvd;
+	uint64_t	chm_evtflags;
+	uint64_t	chm_mnf1;
+	uint64_t	chm_mnf2;
+};
+
+/* VMBUS_CHANMSG_TYPE_CONNECT_RESP */
+struct vmbus_chanmsg_connect_resp {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint8_t		chm_done;
+};
+
+/* VMBUS_CHANMSG_TYPE_DISCONNECT */
+struct vmbus_chanmsg_disconnect {
+	struct vmbus_chanmsg_hdr chm_hdr;
 };
 
 /* VMBUS_CHANMSG_TYPE_CHREQUEST */
@@ -330,9 +356,28 @@ struct vmbus_chanmsg_choffer {
 
 #define VMBUS_CHOFFER_FLAG1_HASMNF	0x01
 
+/* Hyper-V Monitor Notification Facility, guest-to-host trigger array. */
+struct vmbus_mon_trig {
+	uint32_t	mt_pending;
+	uint32_t	mt_armed;
+};
+
+#define VMBUS_MONTRIGS_MAX	4
+#define VMBUS_MONTRIG_LEN	32
+
+struct vmbus_mnf {
+	uint32_t	mnf_state;
+	uint32_t	mnf_rsvd1;
+	struct vmbus_mon_trig mnf_trigs[VMBUS_MONTRIGS_MAX];
+};
+
 #define VMBUS_WIRE_SIZE(name, size) \
 	typedef char check_ ## name[sizeof(struct name) == (size) ? 1 : -1]
 VMBUS_WIRE_SIZE(vmbus_message, 256);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_connect, 40);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_connect_resp, 9);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_disconnect, 8);
+VMBUS_WIRE_SIZE(vmbus_mon_trig, 8);
 VMBUS_WIRE_SIZE(vmbus_chanmsg_choffer, 196);
 VMBUS_WIRE_SIZE(vmbus_chanmsg_chopen, 148);
 VMBUS_WIRE_SIZE(vmbus_chanmsg_chopen_resp, 20);

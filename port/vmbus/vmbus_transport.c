@@ -1,0 +1,299 @@
+/*-
+ * Copyright (c) 2009-2012,2016-2017 Microsoft Corp.
+ * Copyright (c) 2012 NetApp Inc.
+ * Copyright (c) 2012 Citrix Inc.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice unmodified, this list of conditions, and the following
+ *    disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/*
+ * FreeBSD 14.3 vmbus.c, vmbus_var.h and vmbus_chan.c. Keep the message
+ * hypercalls, contact sequence and signal paths. One OpenVMS caller polls
+ * the owning VP in place of FreeBSD interrupt tasks and xact wakeups.
+ */
+#include "vmbus_transport.h"
+
+#define VMBUS_SINT_MESSAGE	2
+#define VMBUS_CONNID_MESSAGE	1
+#define VMBUS_EVTFLAGS_SIZE	256
+
+/* Require channel-specific SynIC events and acknowledged unload (Win8.1+). */
+static const uint32_t vmbus_version[] = {
+	VMBUS_VERSION_WIN10,
+	VMBUS_VERSION_WIN8_1
+};
+
+/* vmbus_msghc_reset and vmbus_msghc_exec_noresult use a wired input page. */
+static int
+vmbus_post(void *arg, const void *data, size_t dsize)
+{
+	struct vmbus_transport *t = arg;
+	struct hypercall_postmsg_in *inprm = t->input.vaddr;
+	uint64_t status;
+	int i;
+
+	if (data == NULL || dsize < sizeof(struct vmbus_chanmsg_hdr) ||
+	    dsize > HYPERCALL_POSTMSGIN_DSIZE_MAX)
+		return (EINVAL);
+
+	/* Reconstruct the input before each retry. Only resource exhaustion
+	 * is transient. A successful post may already have queued a reply. */
+#define HC_RETRY_MAX	20
+	for (i = 0; i < HC_RETRY_MAX; ++i) {
+		memset(inprm, 0, sizeof(*inprm));
+		inprm->hc_connid = VMBUS_CONNID_MESSAGE;
+		inprm->hc_msgtype = HYPERV_MSGTYPE_CHANNEL;
+		inprm->hc_dsize = dsize;
+		memcpy(inprm->hc_data, data, dsize);
+		mb();
+		status = t->hypercall(t->arg, HYPERCALL_POST_MESSAGE, t->input.paddr);
+		if ((uint16_t)status == HYPERCALL_STATUS_SUCCESS)
+			return (0);
+		if ((uint16_t)status != HYPERCALL_INSUFFICIENT_BUFFERS)
+			return (EIO);
+		if (t->poll != NULL)
+			t->poll(t->arg);
+	}
+#undef HC_RETRY_MAX
+	return (EAGAIN);
+}
+
+/* vmbus_msg_task, one message at a time. The host owns a slot again as
+ * soon as msg_type is cleared. Check the live pending flag after mb(). */
+static int
+vmbus_receive_message(void *arg, struct vmbus_message *copy)
+{
+	struct vmbus_transport *t = arg;
+	volatile struct vmbus_message *msg = t->msg.vaddr;
+	unsigned left = t->polls;
+
+	msg += VMBUS_SINT_MESSAGE;
+	while (msg->msg_type == HYPERV_MSGTYPE_NONE) {
+		if (left-- == 0)
+			return (ETIMEDOUT);
+		if (t->poll != NULL)
+			t->poll(t->arg);
+	}
+	mb();
+	*copy = *msg;
+	mb();
+	msg->msg_type = HYPERV_MSGTYPE_NONE;
+	mb();
+	if (msg->msg_flags & VMBUS_MSGFLAG_PENDING)
+		t->eom(t->arg);
+
+	if (copy->msg_type != HYPERV_MSGTYPE_CHANNEL ||
+	    copy->msg_dsize < sizeof(struct vmbus_chanmsg_hdr) ||
+	    copy->msg_dsize > VMBUS_MSG_DSIZE_MAX)
+		return (EIO);
+	return (0);
+}
+
+/* The ring indices have already been published when this callback runs.
+ * A failed notification must not invite the sender to resend the packet. */
+static void
+vmbus_signal(struct vmbus_channel *chan)
+{
+	struct vmbus_transport *t = chan->ch_vmbus->arg;
+	uint32_t *evtflags = t->shared.vaddr;
+	struct vmbus_mnf *mnf2 = t->mnf2.vaddr;
+	struct hyperv_mon_param *monprm;
+	uint64_t status;
+	unsigned trigger;
+
+	chan->ch_signal_error = 0;
+	evtflags += VMBUS_PAGE_SIZE / 2 / sizeof(*evtflags);
+	vmbus_set_bits(&evtflags[chan->ch_id / 32], 1U << (chan->ch_id % 32));
+	if (chan->ch_has_mnf) {
+		trigger = chan->ch_montrig / VMBUS_MONTRIG_LEN;
+		vmbus_set_bits(&mnf2->mnf_trigs[trigger].mt_pending,
+		    1U << (chan->ch_montrig % VMBUS_MONTRIG_LEN));
+	} else {
+		monprm = t->input.vaddr;
+		memset(monprm, 0, sizeof(*monprm));
+		monprm->mp_connid = chan->ch_connid;
+		mb();
+		status = t->hypercall(t->arg, HYPERCALL_SIGNAL_EVENT, t->input.paddr);
+		if ((uint16_t)status != HYPERCALL_STATUS_SUCCESS)
+			chan->ch_signal_error = EIO;
+	}
+}
+
+/* StorVSC hs_wait. Event flags can coalesce, arrive late or be suppressed.
+ * Check the ring on every pass, clearing only this channel's event bit. */
+int
+vmbus_transport_wait(void *channel)
+{
+	struct vmbus_channel *chan = channel;
+	struct vmbus_transport *t;
+	volatile uint32_t *flags;
+	unsigned left;
+	uint32_t mask;
+
+	if (chan == NULL || !chan->ch_opened || chan->ch_vmbus == NULL ||
+	    chan->ch_vmbus->signal != vmbus_signal || chan->ch_vmbus->primary != chan)
+		return (EINVAL);
+	t = chan->ch_vmbus->arg;
+	flags = (uint32_t *)t->event.vaddr +
+	    VMBUS_SINT_MESSAGE * VMBUS_EVTFLAGS_SIZE / sizeof(*flags) + chan->ch_id / 32;
+	mask = 1U << (chan->ch_id % 32);
+	left = t->polls;
+	for (;;) {
+		if (*flags & mask)
+			vmbus_clear_bits(flags, mask);
+		if (!vmbus_rxbr_empty(&chan->ch_rxbr))
+			return (0);
+		if (chan->ch_signal_error != 0)
+			return (chan->ch_signal_error);
+		if (left-- == 0)
+			return (ETIMEDOUT);
+		if (t->poll != NULL)
+			t->poll(t->arg);
+	}
+}
+
+static int
+vmbus_connect(struct vmbus_transport *t, uint32_t version)
+{
+	struct vmbus_chanmsg_connect request = { 0 }, *req = &request;
+	const struct vmbus_chanmsg_connect_resp *resp;
+	struct vmbus_message msg;
+	int error;
+
+	req->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_CONNECT;
+	req->chm_ver = version;
+	req->chm_evtflags = t->shared.paddr;
+	req->chm_mnf1 = t->mnf1.paddr;
+	req->chm_mnf2 = t->mnf2.paddr;
+
+	error = vmbus_post(t, req, sizeof(*req));
+	if (error)
+		return (error);
+
+	/* Once posted, only an explicit rejection permits version fallback. */
+	error = vmbus_receive_message(t, &msg);
+	resp = (const struct vmbus_chanmsg_connect_resp *)msg.msg_data;
+	if (error || msg.msg_dsize < sizeof(*resp) ||
+	    resp->chm_hdr.chm_type != VMBUS_CHANMSG_TYPE_CONNECT_RESP ||
+	    resp->chm_done > 1)
+		return (EISCONN);
+	return (resp->chm_done ? 0 : EOPNOTSUPP);
+}
+
+static bool
+vmbus_valid_pages(struct vmbus_transport *t)
+{
+	const struct hyperv_dma *pages[] = {
+		&t->msg, &t->event, &t->shared, &t->mnf1, &t->mnf2, &t->input
+	};
+	uintptr_t va, prev;
+	unsigned i, j;
+
+	for (i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
+		va = (uintptr_t)pages[i]->vaddr;
+		if (va == 0 || (va & 7) != 0 || pages[i]->size < VMBUS_PAGE_SIZE ||
+		    (pages[i]->paddr & VMBUS_PAGE_MASK) != 0)
+			return (false);
+		for (j = 0; j < i; j++) {
+			prev = (uintptr_t)pages[j]->vaddr;
+			if (pages[i]->paddr == pages[j]->paddr ||
+			    (va > prev ? va - prev : prev - va) < VMBUS_PAGE_SIZE)
+				return (false);
+		}
+	}
+	return (true);
+}
+
+int
+vmbus_transport_connect(struct vmbus_softc *sc, struct vmbus_transport *t)
+{
+	unsigned i;
+	int error;
+
+	if (sc == NULL || t == NULL || t->hypercall == NULL || t->eom == NULL ||
+	    t->polls == 0 || !vmbus_valid_pages(t))
+		return (EINVAL);
+	if (sc->arg != NULL || sc->post != NULL || sc->receive != NULL ||
+	    sc->signal != NULL || sc->primary != NULL || sc->pending.bus != NULL ||
+	    t->owner != NULL)
+		return (EBUSY);
+
+	for (i = 0; i < sizeof(vmbus_version) / sizeof(vmbus_version[0]); ++i) {
+		error = vmbus_connect(t, vmbus_version[i]);
+		if (error == EOPNOTSUPP)
+			continue;
+		if (error && error != EISCONN)
+			return (error);
+		t->owner = sc;
+		sc->arg = t;
+		sc->signal = vmbus_signal;
+		if (error == EISCONN)
+			return (error);
+		t->version = vmbus_version[i];
+		sc->post = vmbus_post;
+		sc->receive = vmbus_receive_message;
+		return (0);
+	}
+	return (EOPNOTSUPP);
+}
+
+int
+vmbus_transport_disconnect(struct vmbus_softc *sc)
+{
+	struct vmbus_chanmsg_disconnect req = { 0 };
+	const struct vmbus_chanmsg_hdr *hdr;
+	struct vmbus_transport *t;
+	struct vmbus_message msg;
+	int error;
+
+	if (sc == NULL || sc->signal != vmbus_signal || sc->arg == NULL)
+		return (EINVAL);
+	if (sc->primary != NULL || sc->pending.bus != NULL)
+		return (EBUSY);
+	t = sc->arg;
+	if (t->owner != sc)
+		return (EINVAL);
+	sc->post = NULL;
+	sc->receive = NULL;
+	if (!t->unloading) {
+		req.chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_DISCONNECT;
+		error = vmbus_post(t, &req, sizeof(req));
+		if (error)
+			return (EISCONN);
+		t->unloading = true;
+	}
+
+	/* Win8.1+ UNLOAD_RESPONSE confirms the host released the pages.
+	 * A retry waits for the original reply without posting a second UNLOAD. */
+	error = vmbus_receive_message(t, &msg);
+	hdr = (const struct vmbus_chanmsg_hdr *)msg.msg_data;
+	if (error || hdr->chm_type != VMBUS_CHANMSG_TYPE_DISCONNECT_RESP)
+		return (EISCONN);
+
+	t->unloading = false;
+	t->owner = NULL;
+	t->version = 0;
+	sc->signal = NULL;
+	sc->arg = NULL;
+	return (0);
+}

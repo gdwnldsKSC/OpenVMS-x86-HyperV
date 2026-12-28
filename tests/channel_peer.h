@@ -27,7 +27,8 @@ extern const struct hyperv_guid storage;
 
 struct peer {
 	enum fault fault;
-	unsigned pages, sent, offer, reply;
+	unsigned pages, sent, offer, reply, vp;
+	const uint64_t *pfns;
 	uint32_t handle;
 	char trace[32];
 	uint8_t open_data[120];
