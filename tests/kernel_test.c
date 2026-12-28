@@ -7,6 +7,9 @@
  * Only return a condition code. Guest physical addresses stay in the kernel.
  */
 #include <vms_macros.h>
+#include <iobddef.h>
+#include <extdef.h>
+#include <ioc_routines.h>
 #include <crbdef.h>
 #include <idbdef.h>
 #include <vecdef.h>
@@ -227,6 +230,42 @@ test_contact(struct vmbus_transport *t)
 	return (error);
 }
 
+/* Exercise the same executive copy as a direct QIO using disjoint
+ * regions of our own nonpaged allocation. No caller address is mapped. */
+static int
+test_copy(uint8_t *base)
+{
+	enum { LENGTH = 128 * 1024, PREFIX = 37 };
+	uint8_t *src = base + 512, *dst = base + 2 * LENGTH;
+	IOBD_PQ desc = NULL;
+	EXT_PQ ext = NULL;
+	int status, moved = 0, offset, i;
+	int error = EIO;
+
+	for (i = 0; i < LENGTH; i++)
+		src[i] = (uint8_t)(i + (i >> 9));
+	memset(dst, 0xcc, LENGTH + PREFIX + 1);
+	status = ioc$create_iobd(dst, LENGTH + PREFIX + 1, IOBD$M_NORESWAIT, &desc);
+	if (!(status & 1))
+		return (EIO);
+	status = ioc$first_extent(desc, &ext, &offset);
+	if (!(status & 1) || offset || !ext || ext->ext$l_length <= PREFIX)
+		goto out;
+	status = ioc$move_to_user(src, LENGTH, ext, PREFIX, &moved);
+	if (!(status & 1) || moved != LENGTH || dst[PREFIX + LENGTH] != 0xcc)
+		goto out;
+	for (i = 0; i < PREFIX; i++)
+		if (dst[i] != 0xcc)
+			goto out;
+	for (i = 0; i < LENGTH; i++)
+		if (dst[PREFIX + i] != (uint8_t)(i + (i >> 9)))
+			goto out;
+	error = 0;
+out:
+	ioc$release_iobd(desc);
+	return (error);
+}
+
 static int
 test_mapping(void)
 {
@@ -274,6 +313,8 @@ test_mapping(void)
 	    io.offset != 4095 || io.page_count != 3 || io.pages != ring.pages + 1 ||
 	    io.data[1] != 3 || io.data[4097] != 4)
 		goto done;
+	if (test_copy(ring.vaddr))
+		goto done;
 	if (test_contact(&t) == 0)
 		status = SS$_NORMAL;
 done:
@@ -315,6 +356,7 @@ main(void)
 	puts("PASS  live DIDT layout, private vector grants, conflicts and reuse");
 	puts("PASS  CRB dispatch, route ownership, interrupt drain and rebind");
 	puts("PASS  StorVSC ring mapping with 128 distinct nonpaged frames");
+	puts("PASS  executive 128 KiB IOBD copy with offset and guard bytes");
 	puts("PASS  CPU-bound kernel IOBD mapping, SINT2 loopback and release");
 	return (EXIT_SUCCESS);
 }

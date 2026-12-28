@@ -20,8 +20,11 @@
 
 #ifdef VMBUS_PRIVATE_ISR
 #define queue_fork vms_test_fork
+extern CPU *vms_test_cpu(void);
+#define current_cpu() vms_test_cpu()
 #else
 #define queue_fork exe_std$primitive_fork
+#define current_cpu() ((CPU *)find_cpu_data)
 #endif
 extern void queue_fork(int64, int64, FKB *);
 extern uint64_t HV_VMBUS_RDMSR(uint32_t);
@@ -210,6 +213,7 @@ hv_start(int64 fr3, int64 fr4, FKB *fork)
 		sc->error = ENXIO;	/* retain the connection for a VP 0 retry */
 
 	if (!sc->error && sc->children.attached != NULL) {
+		sc->disks.cpu = current_cpu();
 		sc->error = hv_disk_scan(&sc->disks, &sc->children.storage);
 		if (!sc->error && sc->disks.next < HV_DISKS) {
 			/* Keep ownership, yielding the fork lock between batches. */
@@ -257,4 +261,46 @@ hv_unitinit(IDB *idb, UCB *unit)
 	mb();
 	queue_fork(0, 0, fork);
 	return (SS$_NORMAL);
+}
+
+/* Keep the original binding for already queued work even if the
+ * transport has failed. Never borrow a different unit's fork block. */
+struct hv_disks *
+hv_disk_owner(UCB *ucb)
+{
+	struct hv_disks *set = &hv_controller.disks;
+	struct hv_slot *slot;
+	unsigned n = ucb->ucb$w_unit;
+
+	if (!n || n >= HV_UNITS || ucb->ucb$w_size < sizeof(struct hv_unit))
+		return (NULL);
+	slot = &set->slot[n - 1];
+	if ((UCB *)slot->unit != ucb || slot->unit->lun != &slot->lun)
+		return (NULL);
+	return (set);
+}
+
+struct hv_disks *
+hv_read_target(UCB *ucb)
+{
+	struct hv_disks *set = &hv_controller.disks;
+
+	if (!atomic_load_acq_32(&set->enabled) ||
+	    !ucb->ucb$v_online || ucb->ucb$v_power || ucb->ucb$v_tim ||
+	    ucb->ucb$b_devclass != DC$_DISK || ucb->ucb$b_flck != SPL$C_IOLOCK8 ||
+	    ucb->ucb$l_ddb != set->ddb || ucb->ucb$l_crb != set->crb)
+		return (NULL);
+	mb();
+	return (hv_disk_owner(ucb));
+}
+
+/* Only the VP 0 fork may inspect or drive the active transport. */
+bool
+hv_read_ready(void)
+{
+	struct hv_controller *sc = &hv_controller;
+
+	return (sc->ready && sc->children.attached && sc->children.channel.ch_opened &&
+	    unit_valid(sc, sc->irq.idb, sc->unit) &&
+	    HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) == 0);
 }

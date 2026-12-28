@@ -4,7 +4,7 @@
 
 /* Simulated Hyper-V at the hypercall boundary. Exercise the production
  * offer scan, per-frame GPADL, channel open, waits and VSTOR client. */
-#include "lun_peer.h"
+#include "read_peer.h"
 #include "vms_children.h"
 
 #ifndef VMBUS_PRIVATE_ISR
@@ -21,6 +21,7 @@ static struct {
 	struct peer control;
 	struct storage_peer storage;
 	struct lun_peer lun;
+	struct read_peer read;
 	bool probing;
 	enum scenario scenario;
 	unsigned allocations, frees, contacts, unloads, extra;
@@ -46,6 +47,12 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 		dma->page_count = 1;
 		return (0);
 	}
+	if (bytes == sizeof(host.read.data)) {
+		CHECK(!host.probing && host.lun.inquiries == 128 && host.lun.capacities == 5);
+		CHECK(host.t->owner->primary->ch_opened && !host.frees);
+		read_map(&host.read, dma);
+		return (0);
+	}
 	CHECK(!dma->vaddr && bytes == sizeof(host.rings) && !host.allocations);
 	if (host.scenario == NO_MEMORY)
 		return (ENOMEM);
@@ -64,6 +71,12 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 void
 hyperv_dma_free(struct hyperv_dma *dma)
 {
+	if (dma->vaddr == host.read.data) {
+		CHECK(host.read.mapped && !host.t->owner->primary && host.frees == 1);
+		host.read.mapped = false;
+		memset(dma, 0, sizeof(*dma));
+		return;
+	}
 	if (dma->vaddr == host.lun.page) {
 		CHECK(host.probing && !host.unloads);
 		if (host.lun.fail_io)
@@ -159,11 +172,12 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 	CHECK(input == host.t->input.paddr);
 	if (code == HYPERCALL_SIGNAL_EVENT) {
 		CHECK(word((uint8_t *)post) == 0x123 && !host.frees);
-		if (host.storage.next == 0) {
-			CHECK(host.probing);
-			CHECK(lun_step(&host.storage, &host.lun) == 0);
-		} else
+		if (host.storage.next)
 			CHECK(host_step(&host.storage) == 0);
+		else if (host.probing)
+			CHECK(lun_step(&host.storage, &host.lun) == 0);
+		else
+			read_step(&host.storage, &host.read, &host.control);
 		return (0);
 	}
 	CHECK(code == HYPERCALL_POST_MESSAGE && post->hc_connid == 1);
@@ -175,7 +189,8 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 		break;
 	case 16:
 		CHECK(!host.control.reply);
-		CHECK(!host.probing && host.allocations == host.frees && ++host.unloads == 1);
+		CHECK(!host.probing && !host.read.mapped);
+		CHECK(host.allocations == host.frees && ++host.unloads == 1);
 		if (host.scenario != CONTACT_TIMEOUT)
 			response(17);
 		break;
@@ -270,9 +285,58 @@ child_test_stage(unsigned attempt)
 		host.control.fault = OK;
 	} else {
 		CHECK(!host.probing && host.lun.inquiries == 128 && host.lun.capacities == 5);
+		CHECK(host.read.mapped);
 		CHECK(bus->primary->ch_opened && bus->event_id == RELID);
 		CHECK(strcmp(host.control.trace, "QGSSSSO") == 0);
 	}
+}
+
+void
+read_expect(unsigned target, unsigned lun, uint32_t first_scsi_lba,
+    uint32_t scsi_blocks, int fault)
+{
+	struct read_request *req = &host.read.request;
+	uint32_t capacity;
+
+	CHECK(host.read.mapped && !req->remaining && !req->calls);
+	CHECK(host.control.fault == OK && fault >= 0 && fault <= 3);
+	if (target == 0 && lun == 0) {
+		req->sector = 512;
+		capacity = 4096;
+	} else if (target == 0 && lun == 4) {
+		req->sector = 2048;
+		capacity = 1024;
+	} else {
+		CHECK(target == 1 && lun == 63);
+		req->sector = 4096;
+		capacity = 0x30000000;
+	}
+	CHECK(scsi_blocks && (uint64_t)first_scsi_lba + scsi_blocks <= capacity);
+	req->target = target;
+	req->lun = lun;
+	req->lba = first_scsi_lba;
+	req->remaining = scsi_blocks;
+	req->fault = fault;
+}
+
+void
+read_done(unsigned calls)
+{
+	struct read_request *req = &host.read.request;
+
+	CHECK(req->calls == calls && !req->remaining && !host.control.reply);
+	if (host.storage.calls) {
+		CHECK(vmbus_rxbr_empty(&host.storage.rx));
+		CHECK(vmbus_txbr_empty(&host.storage.tx));
+	}
+	if (host.control.fault == FAIL_CLOSE) {
+		struct vmbus_channel *ch = host.t->owner->primary;
+
+		CHECK(ch && ch->ch_opened && ch->ch_bufring_gpadl == host.control.handle);
+		CHECK(host.read.mapped && !host.frees && !host.unloads);
+		CHECK(strchr(host.control.trace, 'C'));
+	}
+	memset(req, 0, sizeof(*req));
 }
 
 static void

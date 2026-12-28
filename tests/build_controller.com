@@ -11,6 +11,10 @@ $ cc 'options' /object=[.tests.controller]vms_driver.obj -
     [.port.vmbus]vms_driver.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.controller]vms_disk.obj -
     [.port.vmbus]vms_disk.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.controller]vms_qio.obj -
+    [.port.vmbus]vms_qio.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.controller]qio_test.obj -
+    [.tests]qio_test.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.controller]vms_controller.obj -
     [.port.vmbus]vms_controller.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.controller]vms_dispatch.obj -
@@ -44,7 +48,7 @@ $ cc 'options' /object=[.tests.controller]hyperv_busdma.obj -
 $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]controller_test.map/full -
     [.tests.controller]controller_test.obj,[.tests.controller]vms_driver.obj, -
     [.tests.controller]vms_controller.obj,[.tests.controller]vms_dispatch.obj, -
-    [.tests.controller]vms_disk.obj, -
+    [.tests.controller]vms_disk.obj,[.tests.controller]vms_qio.obj,[.tests.controller]qio_test.obj, -
     [.tests.controller]vms_vector.obj, -
     [.tests.controller]vms_children.obj, -
     [.tests.controller]scsi_all.obj, -

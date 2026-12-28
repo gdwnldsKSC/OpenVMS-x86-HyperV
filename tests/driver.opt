@@ -4,6 +4,7 @@ CLUSTER=VMSDRIVER,,,-
  [.tests.driver]vms_driver.obj,-
  [.tests.driver]vms_controller.obj,-
  [.tests.driver]vms_disk.obj,-
+ [.tests.driver]vms_qio.obj,-
  [.tests.driver]vms_children.obj,-
  [.tests.driver]scsi_all.obj,-
  [.tests.driver]hv_storvsc_drv_freebsd.obj,-

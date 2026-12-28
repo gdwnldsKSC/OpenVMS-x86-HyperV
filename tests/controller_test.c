@@ -55,6 +55,7 @@ static unsigned requests, queued, vp, reads;
 static unsigned allocations, starts, stops, frees;
 
 void test_vmbus_children(void);
+void test_qio(struct hv_unit *, unsigned *, bool);
 void child_test_start(struct vmbus_transport *, unsigned);
 void child_test_stop(struct vmbus_transport *);
 void child_test_stage(unsigned);
@@ -179,12 +180,13 @@ check_disks(void)
 		DT_UCB *disk = &slots[n].disk;
 
 		CHECK(u->ucb$w_unit == n && u->ucb$l_ddb == &ddb && u->ucb$l_crb == &crb);
-		CHECK(!u->ucb$v_online && !u->ucb$v_valid);
-		CHECK(!(u->ucb$l_devchar & (DEV$M_AVL | DEV$M_ODV | DEV$M_MNT)));
+		CHECK(!u->ucb$v_valid && !(u->ucb$l_devchar & (DEV$M_ODV | DEV$M_MNT)));
 		if (n != 1 && n != 5 && n != 128) {
 			CHECK(!dev && u->ucb$b_devclass == DC$_MISC);
+			CHECK(!u->ucb$v_online && !(u->ucb$l_devchar & DEV$M_AVL));
 			continue;
 		}
+		CHECK(u->ucb$v_online && (u->ucb$l_devchar & DEV$M_AVL));
 		CHECK(dev && dev->target_id == (n - 1) / 64 && dev->lun == (n - 1) % 64);
 		CHECK(u->ucb$b_devclass == DC$_DISK && u->ucb$b_devtype == DT$_GENERIC_DK);
 		CHECK(u->ucb$w_devbufsiz == 512 && disk->ucb$l_maxbcnt == 128 * 1024);
@@ -362,10 +364,11 @@ main(void)
 	if (!discover) {
 		puts("PASS  sparse SCSI discovery, sense handling, probe retention and retry");
 		puts("PASS  disk ownership revalidation after a controller or power change");
-		puts("PASS  native offline disk UCBs, late unit delivery and 64-bit block counts");
+		puts("PASS  native read-only disk UCBs, late unit delivery and 64-bit block counts");
 	}
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
 	CHECK(requests == discover && starts == 4 && allocations == 4);
+	test_qio(slots, &vp, discover);
 	slot.didt$l_vec = 0;
 	CHECK(!CTRL() && !UNIT());
 	printf("PASS  %s vector, driver tables, fork, contact and StorVSC retry\n",

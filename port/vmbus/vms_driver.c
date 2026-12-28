@@ -2,7 +2,7 @@
  * Copyright (c) 2026, gdwnldsKSC
  */
 
-/* Unit zero controls XBUS. Other units are offline SCSI address slots. */
+/* Unit zero controls XBUS. Only discovered disks accept direct read requests. */
 #include "vms_disk.h"
 #include <adpdef.h>
 #include <ssdef.h>
@@ -11,6 +11,7 @@
 #include <ddtdef.h>
 #include <dptdef.h>
 #include <fdtdef.h>
+#include <iodef.h>
 #include <vms_drivers.h>
 
 extern DPT driver$dpt;
@@ -50,7 +51,12 @@ driver$init_tables(void)
 	ini_dpt_end(&driver$dpt);
 	ini_ddt_ctrlinit(&driver$ddt, hv_ctrlinit);
 	ini_ddt_unitinit(&driver$ddt, hv_unitinit);
+	ini_ddt_start(&driver$ddt, hv_read_start);
 	ini_ddt_end(&driver$ddt);
+	ini_fdt_act(&driver$fdt, IO$_READLBLK, hv_read_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_READPBLK, hv_read_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_PACKACK, hv_read_fdt, DIRECT);
+	ini_fdt_act(&driver$fdt, IO$_AVAILABLE, hv_read_fdt, DIRECT);
 	ini_fdt_end(&driver$fdt);
 	return (SS$_NORMAL);
 }
