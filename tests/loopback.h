@@ -5,15 +5,7 @@
 #define VMBUS_LOOPBACK_H
 
 #include <stdio.h>
-#include "vmbus_brvar.h"
-
-/* Only the two rings and their observable notification requests. */
-struct vmbus_channel {
-	struct vmbus_txbr ch_txbr;
-	struct vmbus_rxbr ch_rxbr;
-	unsigned tx_events;
-	unsigned rx_events;
-};
+#include "vmbus_chanvar.h"
 
 #define vmbus_chan_signal_tx(c) ((c)->tx_events++)
 #define vmbus_chan_signal_rx(c) ((c)->rx_events++)

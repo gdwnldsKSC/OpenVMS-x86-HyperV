@@ -145,4 +145,197 @@ struct vmbus_chanpkt {
 
 typedef char vmbus_packet_size[sizeof(struct vmbus_chanpkt) == 16 ? 1 : -1];
 
+/* FreeBSD channel messages use byte packing, including the first PFN. */
+#define VMBUS_CHAN_MAX			2048
+#define HYPERV_MSGTYPE_CHANNEL		1
+#define VMBUS_PAGE_SHIFT		12
+#define VMBUS_PAGE_SIZE			(1U << VMBUS_PAGE_SHIFT)
+#define VMBUS_PAGE_MASK			(VMBUS_PAGE_SIZE - 1)
+
+struct hyperv_guid {
+	uint8_t hv_guid[16];
+};
+
+#pragma pack(push, 1)
+/*
+ * Hyper-V SynIC message format.
+ */
+
+#define VMBUS_MSG_DSIZE_MAX		240
+#define VMBUS_MSG_SIZE			256
+
+struct vmbus_message {
+	uint32_t	msg_type;	/* HYPERV_MSGTYPE_ */
+	uint8_t		msg_dsize;	/* data size */
+	uint8_t		msg_flags;	/* VMBUS_MSGFLAG_ */
+	uint16_t	msg_rsvd;
+	uint64_t	msg_id;
+	uint8_t		msg_data[VMBUS_MSG_DSIZE_MAX];
+};
+
+/*
+ * Channel messages
+ * - Embedded in vmbus_message.msg_data, e.g. response and notification.
+ * - Embedded in hypercall_postmsg_in.hc_data, e.g. request.
+ */
+
+#define VMBUS_CHANMSG_TYPE_CHOFFER		1	/* NOTE */
+#define VMBUS_CHANMSG_TYPE_CHRESCIND		2	/* NOTE */
+#define VMBUS_CHANMSG_TYPE_CHREQUEST		3	/* REQ */
+#define VMBUS_CHANMSG_TYPE_CHOFFER_DONE		4	/* NOTE */
+#define VMBUS_CHANMSG_TYPE_CHOPEN		5	/* REQ */
+#define VMBUS_CHANMSG_TYPE_CHOPEN_RESP		6	/* RESP */
+#define VMBUS_CHANMSG_TYPE_CHCLOSE		7	/* REQ */
+#define VMBUS_CHANMSG_TYPE_GPADL_CONN		8	/* REQ */
+#define VMBUS_CHANMSG_TYPE_GPADL_SUBCONN	9	/* REQ */
+#define VMBUS_CHANMSG_TYPE_GPADL_CONNRESP	10	/* RESP */
+#define VMBUS_CHANMSG_TYPE_GPADL_DISCONN	11	/* REQ */
+#define VMBUS_CHANMSG_TYPE_GPADL_DISCONNRESP	12	/* RESP */
+
+struct vmbus_chanmsg_hdr {
+	uint32_t	chm_type;	/* VMBUS_CHANMSG_TYPE_ */
+	uint32_t	chm_rsvd;
+};
+
+/* VMBUS_CHANMSG_TYPE_CHREQUEST */
+struct vmbus_chanmsg_chrequest {
+	struct vmbus_chanmsg_hdr chm_hdr;
+};
+
+/* VMBUS_CHANMSG_TYPE_CHOPEN */
+struct vmbus_chanmsg_chopen {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_chanid;
+	uint32_t	chm_openid;
+	uint32_t	chm_gpadl;
+	uint32_t	chm_vcpuid;
+	uint32_t	chm_txbr_pgcnt;
+#define VMBUS_CHANMSG_CHOPEN_UDATA_SIZE	120
+	uint8_t		chm_udata[VMBUS_CHANMSG_CHOPEN_UDATA_SIZE];
+};
+
+/* VMBUS_CHANMSG_TYPE_CHOPEN_RESP */
+struct vmbus_chanmsg_chopen_resp {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_chanid;
+	uint32_t	chm_openid;
+	uint32_t	chm_status;
+};
+
+/* VMBUS_CHANMSG_TYPE_GPADL_CONN */
+struct vmbus_chanmsg_gpadl_conn {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_chanid;
+	uint32_t	chm_gpadl;
+	uint16_t	chm_range_len;
+	uint16_t	chm_range_cnt;
+	struct vmbus_gpa_range chm_range;
+};
+
+#define VMBUS_CHANMSG_GPADL_CONN_PGMAX		26
+
+/* VMBUS_CHANMSG_TYPE_GPADL_SUBCONN */
+struct vmbus_chanmsg_gpadl_subconn {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_msgno;
+	uint32_t	chm_gpadl;
+	uint64_t	chm_gpa_page[];
+};
+
+#define VMBUS_CHANMSG_GPADL_SUBCONN_PGMAX	28
+
+/* VMBUS_CHANMSG_TYPE_GPADL_CONNRESP */
+struct vmbus_chanmsg_gpadl_connresp {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_chanid;
+	uint32_t	chm_gpadl;
+	uint32_t	chm_status;
+};
+
+/* VMBUS_CHANMSG_TYPE_CHCLOSE */
+struct vmbus_chanmsg_chclose {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_chanid;
+};
+
+/* VMBUS_CHANMSG_TYPE_GPADL_DISCONN */
+struct vmbus_chanmsg_gpadl_disconn {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_chanid;
+	uint32_t	chm_gpadl;
+};
+
+/* The teardown acknowledgement contains just the GPADL handle. */
+struct vmbus_chanmsg_gpadl_disconnresp {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	uint32_t	chm_gpadl;
+};
+
+/* Size of the user defined data buffer for non-pipe offers */
+#define VMBUS_CHANMSG_CHOFFER_UDATA_SIZE		120
+
+/* Size of the user defined data buffer for pipe offers. */
+#define VMBUS_CHANMSG_CHOFFER_UDATA_PIPE_SIZE		116
+
+/* VMBUS_CHANMSG_TYPE_CHOFFER */
+struct vmbus_chanmsg_choffer {
+	struct vmbus_chanmsg_hdr chm_hdr;
+	struct hyperv_guid chm_chtype;
+	struct hyperv_guid chm_chinst;
+	uint64_t	chm_chlat;	/* unit: 100ns */
+	uint32_t	chm_chrev;
+	uint32_t	chm_svrctx_sz;
+	uint16_t	chm_chflags;
+	uint16_t	chm_mmio_sz;	/* unit: MB */
+
+	union {
+		/* Non-pipes */
+		struct {
+			uint8_t	user_def[VMBUS_CHANMSG_CHOFFER_UDATA_SIZE];
+		} std;
+		/*
+		 * Pipes:
+		 * For integrated pipe protocol, which is implemented on
+		 * top of standard user-defined data. Pipe clients have
+		 * VMBUS_CHANMSG_CHOFFER_UDATA_PIPE_SIZE bytes left for
+		 * their own user.
+		 */
+		struct {
+			uint32_t pipe_mode;
+			uint8_t
+			    user_def[VMBUS_CHANMSG_CHOFFER_UDATA_PIPE_SIZE];
+		} pipe;
+	} chm_udata;
+
+	uint16_t	chm_subidx;
+	uint16_t	chm_rsvd;
+	uint32_t	chm_chanid;
+	uint8_t		chm_montrig;
+	uint8_t		chm_flags1;	/* VMBUS_CHOFFER_FLAG1_ */
+	uint16_t	chm_flags2;
+	uint32_t	chm_connid;
+};
+#pragma pack(pop)
+
+/* Server Flag */
+#define VMBUS_CHAN_TLNPI_PROVIDER_OFFER			0x2000
+
+#define VMBUS_CHOFFER_FLAG1_HASMNF	0x01
+
+#define VMBUS_WIRE_SIZE(name, size) \
+	typedef char check_ ## name[sizeof(struct name) == (size) ? 1 : -1]
+VMBUS_WIRE_SIZE(vmbus_message, 256);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_choffer, 196);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_chopen, 148);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_chopen_resp, 20);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_gpadl_connresp, 20);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_chclose, 12);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_gpadl_disconn, 16);
+VMBUS_WIRE_SIZE(vmbus_chanmsg_gpadl_disconnresp, 12);
+#undef VMBUS_WIRE_SIZE
+typedef char check_first_pfn[offsetof(struct vmbus_chanmsg_gpadl_conn,
+    chm_range.gpa_page) == 28 ? 1 : -1];
+typedef char check_next_pfn[offsetof(struct vmbus_chanmsg_gpadl_subconn,
+    chm_gpa_page) == 16 ? 1 : -1];
+
 #endif /* _VMBUS_REG_H_ */

@@ -27,9 +27,21 @@
 #ifndef _VMBUS_H_
 #define _VMBUS_H_
 
-/* OpenVMS subset of FreeBSD include/vmbus.h for in-band packets. */
+/* OpenVMS subset of FreeBSD include/vmbus.h for channel setup and in-band packets. */
 #include <stddef.h>
 #include <stdint.h>
+
+/* Physical addresses in channel messages are always 64 bits. */
+typedef uint64_t bus_addr_t;
+
+/*
+ * GPA stuffs.
+ */
+struct vmbus_gpa_range {
+	uint32_t	gpa_len;
+	uint32_t	gpa_ofs;
+	uint64_t	gpa_page[];
+};
 
 #define VMBUS_CHANPKT_SIZE_SHIFT	3
 
@@ -55,9 +67,31 @@ struct vmbus_chanpkt_hdr {
 typedef char vmbus_hdr_size[sizeof(struct vmbus_chanpkt_hdr) == 16 ? 1 : -1];
 typedef char vmbus_hdr_id[offsetof(struct vmbus_chanpkt_hdr, cph_xactid) == 8 ? 1 : -1];
 
+struct vmbus_chan_br {
+	void		*cbr;
+	bus_addr_t	cbr_paddr;
+	int		cbr_txsz;
+	int		cbr_rxsz;
+};
+
 struct vmbus_channel;
+typedef void	(*vmbus_chan_callback_t)(struct vmbus_channel *, void *);
 typedef int	(*vmbus_br_copy_callback_t)(void *, int, void *);
 
+/* Caller supplies contiguous 4 KiB frames. On EISCONN keep the memory
+ * reserved and retry close_direct until the disconnect is acknowledged. */
+int		vmbus_chan_open_br(struct vmbus_channel *chan,
+		    const struct vmbus_chan_br *cbr, const void *udata,
+		    int udlen, vmbus_chan_callback_t cb, void *cbarg);
+int		vmbus_chan_close_direct(struct vmbus_channel *chan);
+/* A failed standalone connect may leave a nonzero handle. Disconnect it
+ * successfully before releasing the associated memory. */
+int		vmbus_chan_gpadl_connect(struct vmbus_channel *chan,
+		    bus_addr_t paddr, int size, uint32_t *gpadl);
+int		vmbus_chan_gpadl_disconnect(struct vmbus_channel *chan,
+		    uint32_t gpadl);
+
+/* Use only between successful open and the first close attempt. */
 int		vmbus_chan_recv(struct vmbus_channel *chan, void *data, int *dlen,
 		    uint64_t *xactid);
 int		vmbus_chan_send(struct vmbus_channel *chan, uint16_t type,

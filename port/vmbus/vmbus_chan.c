@@ -26,9 +26,373 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* OpenVMS subset. The test supplies the channel and event destinations. */
-#include "vmbus_brvar.h"
+/* OpenVMS subset. Caller-owned rings and serialized channel messages. */
+#include <limits.h>
 #include "loopback.h"
+
+/* Reject invalid ranges before clearing the caller's memory. */
+static bool
+vmbus_valid_range(bus_addr_t paddr, int size)
+{
+	return (paddr <= UINT64_MAX - (size - 1) &&
+	    (size >> VMBUS_PAGE_SHIFT) <=
+	    (UINT16_MAX - offsetof(struct vmbus_gpa_range, gpa_page)) /
+	    sizeof(uint64_t));
+}
+
+int
+vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
+    const void *udata, int udlen, vmbus_chan_callback_t cb, void *cbarg)
+{
+	struct vmbus_softc *sc = chan->ch_vmbus;
+	const struct vmbus_message *msg;
+	struct vmbus_chanmsg_chopen *req;
+	struct vmbus_msghc *mh;
+	uint32_t status;
+	int error, txbr_size, rxbr_size;
+	uint8_t *br;
+
+	if (sc == NULL || cbr == NULL || udlen < 0 ||
+	    (udlen != 0 && udata == NULL))
+		return (EINVAL);
+	/* Check ownership before zeroing even one byte of a live ring. */
+	if (chan->ch_opened || chan->ch_bufring_gpadl != 0)
+		return (EBUSY);
+	if (udlen > VMBUS_CHANMSG_CHOPEN_UDATA_SIZE) {
+		vmbus_chan_printf(chan,
+		    "invalid udata len %d for chan%u\n", udlen, chan->ch_id);
+		return (EINVAL);
+	}
+
+	br = cbr->cbr;
+	txbr_size = cbr->cbr_txsz;
+	rxbr_size = cbr->cbr_rxsz;
+	if (br == NULL || ((uintptr_t)br & 7) != 0 ||
+	    txbr_size < 2 * (int)VMBUS_PAGE_SIZE || rxbr_size < 2 * (int)VMBUS_PAGE_SIZE ||
+	    ((txbr_size | rxbr_size | cbr->cbr_paddr) & VMBUS_PAGE_MASK) != 0 ||
+	    txbr_size > INT_MAX - rxbr_size ||
+	    !vmbus_valid_range(cbr->cbr_paddr, txbr_size + rxbr_size))
+		return (EINVAL);
+
+	/*
+	 * Zero out the TX/RX bufrings, in case that they were used before.
+	 */
+	memset(br, 0, txbr_size + rxbr_size);
+
+	chan->ch_cb = cb;
+	chan->ch_cbarg = cbarg;
+
+	/* TX bufring comes first */
+	vmbus_txbr_setup(&chan->ch_txbr, br, txbr_size);
+	/* RX bufring immediately follows TX bufring */
+	vmbus_rxbr_setup(&chan->ch_rxbr, br + txbr_size, rxbr_size);
+
+	/*
+	 * Connect the bufrings, both RX and TX, to this channel.
+	 */
+	error = vmbus_chan_gpadl_connect(chan, cbr->cbr_paddr,
+	    txbr_size + rxbr_size, &chan->ch_bufring_gpadl);
+	if (error) {
+		vmbus_chan_printf(chan,
+		    "failed to connect bufring GPADL to chan%u\n", chan->ch_id);
+		goto failed;
+	}
+
+	/*
+	 * Open channel w/ the bufring GPADL on the target CPU.
+	 */
+	mh = vmbus_msghc_get(sc, sizeof(*req));
+	if (mh == NULL) {
+		vmbus_chan_printf(chan,
+		    "can not get msg hypercall for chopen(chan%u)\n",
+		    chan->ch_id);
+		error = ENXIO;
+		goto failed;
+	}
+
+	req = vmbus_msghc_dataptr(mh);
+	req->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_CHOPEN;
+	req->chm_chanid = chan->ch_id;
+	req->chm_openid = chan->ch_id;
+	req->chm_gpadl = chan->ch_bufring_gpadl;
+	req->chm_vcpuid = chan->ch_vcpuid;
+	req->chm_txbr_pgcnt = txbr_size >> VMBUS_PAGE_SHIFT;
+	if (udlen > 0)
+		memcpy(req->chm_udata, udata, udlen);
+
+	error = vmbus_msghc_exec(sc, mh);
+	if (error) {
+		vmbus_chan_printf(chan,
+		    "chopen(chan%u) msg hypercall exec failed: %d\n",
+		    chan->ch_id, error);
+		vmbus_msghc_put(sc, mh);
+		goto failed;
+	}
+
+	/* A lost acknowledgement leaves the open uncertain. Close first. */
+	msg = vmbus_msghc_wait_result(sc, mh);
+	if (msg == NULL) {
+		error = mh->error;
+		vmbus_msghc_put(sc, mh);
+		chan->ch_opened = true;
+		goto failed;
+	}
+	status = ((const struct vmbus_chanmsg_chopen_resp *)
+	    msg->msg_data)->chm_status;
+	vmbus_msghc_put(sc, mh);
+
+	if (status == 0) {
+		chan->ch_opened = true;
+		return (0);
+	}
+
+	vmbus_chan_printf(chan, "failed to open chan%u\n", chan->ch_id);
+	error = ENXIO;
+
+failed:
+	if (vmbus_chan_close_direct(chan) != 0)
+		return (EISCONN);
+	return (error);
+}
+
+int
+vmbus_chan_gpadl_connect(struct vmbus_channel *chan, bus_addr_t paddr,
+    int size, uint32_t *gpadl0)
+{
+	struct vmbus_softc *sc = chan->ch_vmbus;
+	struct vmbus_msghc *mh;
+	struct vmbus_chanmsg_gpadl_conn *req;
+	const struct vmbus_message *msg;
+	size_t reqsz;
+	uint32_t gpadl, status;
+	int page_count, range_len, i, cnt, error;
+	uint64_t page_id;
+
+	if (sc == NULL || gpadl0 == NULL || *gpadl0 != 0 || size <= 0 ||
+	    ((size | paddr) & VMBUS_PAGE_MASK) != 0 ||
+	    paddr > UINT64_MAX - (size - 1))
+		return (EINVAL);
+
+	page_count = size >> VMBUS_PAGE_SHIFT;
+	page_id = paddr >> VMBUS_PAGE_SHIFT;
+
+	range_len = offsetof(struct vmbus_gpa_range, gpa_page[page_count]);
+	/*
+	 * We don't support multiple GPA ranges.
+	 */
+	if (range_len > UINT16_MAX) {
+		vmbus_chan_printf(chan, "GPA too large, %d pages\n",
+		    page_count);
+		return EOPNOTSUPP;
+	}
+
+	/*
+	 * Allocate GPADL id.
+	 */
+	gpadl = vmbus_gpadl_alloc(sc);
+
+	/*
+	 * Connect this GPADL to the target channel.
+	 *
+	 * NOTE:
+	 * Since each message can only hold small set of page
+	 * addresses, several messages may be required to
+	 * complete the connection.
+	 */
+	if (page_count > VMBUS_CHANMSG_GPADL_CONN_PGMAX)
+		cnt = VMBUS_CHANMSG_GPADL_CONN_PGMAX;
+	else
+		cnt = page_count;
+	page_count -= cnt;
+
+	reqsz = offsetof(struct vmbus_chanmsg_gpadl_conn,
+	    chm_range.gpa_page[cnt]);
+	mh = vmbus_msghc_get(sc, reqsz);
+	if (mh == NULL) {
+		vmbus_chan_printf(chan,
+		    "can not get msg hypercall for gpadl_conn(chan%u)\n",
+		    chan->ch_id);
+		return EIO;
+	}
+
+	req = vmbus_msghc_dataptr(mh);
+	req->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_GPADL_CONN;
+	req->chm_chanid = chan->ch_id;
+	req->chm_gpadl = gpadl;
+	req->chm_range_len = range_len;
+	req->chm_range_cnt = 1;
+	req->chm_range.gpa_len = size;
+	req->chm_range.gpa_ofs = 0;
+	for (i = 0; i < cnt; ++i)
+		req->chm_range.gpa_page[i] = page_id++;
+
+	error = vmbus_msghc_exec(sc, mh);
+	if (error) {
+		vmbus_chan_printf(chan,
+		    "gpadl_conn(chan%u) msg hypercall exec failed: %d\n",
+		    chan->ch_id, error);
+		vmbus_msghc_put(sc, mh);
+		return error;
+	}
+
+	while (page_count > 0) {
+		struct vmbus_chanmsg_gpadl_subconn *subreq;
+
+		if (page_count > VMBUS_CHANMSG_GPADL_SUBCONN_PGMAX)
+			cnt = VMBUS_CHANMSG_GPADL_SUBCONN_PGMAX;
+		else
+			cnt = page_count;
+		page_count -= cnt;
+
+		reqsz = offsetof(struct vmbus_chanmsg_gpadl_subconn,
+		    chm_gpa_page[cnt]);
+		vmbus_msghc_reset(mh, reqsz);
+
+		subreq = vmbus_msghc_dataptr(mh);
+		subreq->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_GPADL_SUBCONN;
+		subreq->chm_gpadl = gpadl;
+		for (i = 0; i < cnt; ++i)
+			subreq->chm_gpa_page[i] = page_id++;
+
+		error = vmbus_msghc_exec_noresult(mh);
+		if (error)
+			goto uncertain;
+	}
+	KASSERT(page_count == 0, ("invalid page count %d", page_count));
+
+	msg = vmbus_msghc_wait_result(sc, mh);
+	if (msg == NULL) {
+		error = mh->error;
+		goto uncertain;
+	}
+	status = ((const struct vmbus_chanmsg_gpadl_connresp *)
+	    msg->msg_data)->chm_status;
+
+	vmbus_msghc_put(sc, mh);
+
+	if (status != 0) {
+		vmbus_chan_printf(chan, "gpadl_conn(chan%u) failed: %u\n",
+		    chan->ch_id, status);
+		return EIO;
+	}
+
+	/* Done; commit the GPADL id. */
+	*gpadl0 = gpadl;
+	return 0;
+
+uncertain:
+	/* The host accepted at least the header. Preserve the handle so
+	 * the caller can disconnect even if a continuation or reply failed. */
+	vmbus_msghc_put(sc, mh);
+	*gpadl0 = gpadl;
+	return (error);
+}
+
+/*
+ * Disconnect the GPA from the target channel
+ */
+int
+vmbus_chan_gpadl_disconnect(struct vmbus_channel *chan, uint32_t gpadl)
+{
+	struct vmbus_softc *sc = chan->ch_vmbus;
+	struct vmbus_msghc *mh;
+	struct vmbus_chanmsg_gpadl_disconn *req;
+	int error;
+
+	if (sc == NULL || gpadl == 0)
+		return (EINVAL);
+
+	mh = vmbus_msghc_get(sc, sizeof(*req));
+	if (mh == NULL) {
+		vmbus_chan_printf(chan,
+		    "can not get msg hypercall for gpadl_disconn(chan%u)\n",
+		    chan->ch_id);
+		return (EBUSY);
+	}
+
+	req = vmbus_msghc_dataptr(mh);
+	req->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_GPADL_DISCONN;
+	req->chm_chanid = chan->ch_id;
+	req->chm_gpadl = gpadl;
+
+	error = vmbus_msghc_exec(sc, mh);
+	if (error) {
+		vmbus_msghc_put(sc, mh);
+
+		vmbus_chan_printf(chan,
+		    "gpadl_disconn(chan%u) msg hypercall exec failed: %d\n",
+		    chan->ch_id, error);
+		return (error);
+	}
+
+	if (vmbus_msghc_wait_result(sc, mh) == NULL)
+		error = mh->error;
+	vmbus_msghc_put(sc, mh);
+	return (error);
+}
+
+int
+vmbus_chan_close_direct(struct vmbus_channel *chan)
+{
+	struct vmbus_softc *sc = chan->ch_vmbus;
+	struct vmbus_msghc *mh;
+	struct vmbus_chanmsg_chclose *req;
+	int error;
+
+	if (sc == NULL)
+		return (EINVAL);
+	if (!chan->ch_opened)
+		goto disconnect;
+
+	/*
+	 * Close this channel.
+	 */
+	mh = vmbus_msghc_get(sc, sizeof(*req));
+	if (mh == NULL) {
+		vmbus_chan_printf(chan,
+		    "can not get msg hypercall for chclose(chan%u)\n",
+		    chan->ch_id);
+		return (EISCONN);
+	}
+
+	req = vmbus_msghc_dataptr(mh);
+	req->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_CHCLOSE;
+	req->chm_chanid = chan->ch_id;
+
+	error = vmbus_msghc_exec_noresult(mh);
+	vmbus_msghc_put(sc, mh);
+
+	if (error) {
+		vmbus_chan_printf(chan,
+		    "chclose(chan%u) msg hypercall exec failed: %d\n",
+		    chan->ch_id, error);
+		return (EISCONN);
+	}
+	chan->ch_opened = false;
+
+disconnect:
+	/*
+	 * Disconnect the TX+RX bufrings from this channel.
+	 */
+	if (chan->ch_bufring_gpadl != 0) {
+		int error1;
+
+		error1 = vmbus_chan_gpadl_disconnect(chan,
+		    chan->ch_bufring_gpadl);
+		if (error1) {
+			/* Keep the handle for a later retry. */
+			return (EISCONN);
+		}
+		chan->ch_bufring_gpadl = 0;
+	}
+
+	/* open_br uses caller-owned storage. Drop all borrowed addresses. */
+	chan->ch_txbr.txbr.vbr = NULL;
+	chan->ch_rxbr.rxbr.vbr = NULL;
+	chan->ch_cb = NULL;
+	chan->ch_cbarg = NULL;
+	return (0);
+}
 
 int
 vmbus_chan_send(struct vmbus_channel *chan, uint16_t type, uint16_t flags,
@@ -108,5 +472,47 @@ vmbus_chan_recv(struct vmbus_channel *chan, void *data, int *dlen0,
 	if (!error && sig_event)
 		vmbus_chan_signal_rx(chan);
 
+	return (0);
+}
+
+/* Select a modern primary channel on a bus that has already connected. */
+int
+vmbus_chan_msgproc_choffer(struct vmbus_softc *sc,
+    const struct vmbus_message *msg, struct vmbus_channel *chan)
+{
+	const struct vmbus_chanmsg_choffer *offer;
+
+	if (sc == NULL || sc->post == NULL || sc->receive == NULL ||
+	    chan == NULL || msg == NULL ||
+	    msg->msg_type != HYPERV_MSGTYPE_CHANNEL ||
+	    msg->msg_dsize != sizeof(*offer))
+		return (EINVAL);
+	offer = (const struct vmbus_chanmsg_choffer *)msg->msg_data;
+	if (offer->chm_hdr.chm_type != VMBUS_CHANMSG_TYPE_CHOFFER ||
+	    offer->chm_chanid == 0 || offer->chm_chanid >= VMBUS_CHAN_MAX ||
+	    offer->chm_subidx != 0)
+		return (EINVAL);
+	if (chan->ch_vmbus != NULL)
+		return (EBUSY);
+
+	chan->ch_vmbus = sc;
+	vmbus_rxbr_init(&chan->ch_rxbr);
+	vmbus_txbr_init(&chan->ch_txbr);
+	chan->ch_id = offer->chm_chanid;
+	chan->ch_subidx = offer->chm_subidx;
+	chan->ch_guid_type = offer->chm_chtype;
+	chan->ch_guid_inst = offer->chm_chinst;
+	chan->ch_connid = offer->chm_connid;
+	return (0);
+}
+
+int
+vmbus_chan_free(struct vmbus_channel *chan)
+{
+	if (chan->ch_opened || chan->ch_bufring_gpadl != 0)
+		return (EBUSY);
+	vmbus_rxbr_deinit(&chan->ch_rxbr);
+	vmbus_txbr_deinit(&chan->ch_txbr);
+	memset(chan, 0, sizeof(*chan));
 	return (0);
 }
