@@ -7,5 +7,7 @@ device = "Hyper-V VMBus controller"
     driver = SYS$HVDRIVER.EXE
     adapter = XBUS
     id = "MSFT1000"
+    ! Unit 0 is the controller. Reserve one offline slot per SCSI address.
+    units = 129
     num_vectors = 1
 end_device

@@ -2,8 +2,8 @@
  * Copyright (c) 2026, gdwnldsKSC
  */
 
-/* One nonremovable XBUS controller. No user I/O functions yet. */
-#include "vms_controller.h"
+/* Unit zero controls XBUS. Other units are offline SCSI address slots. */
+#include "vms_disk.h"
 #include <adpdef.h>
 #include <ssdef.h>
 #include <spldef.h>
@@ -31,7 +31,7 @@ hv_structure(CRB *crb, DDB *ddb, IDB *idb, ORB *orb, UCB *ucb)
 	if (ucb != NULL) {
 		ucb->ucb$b_flck = SPL$C_IOLOCK8;
 		ucb->ucb$b_dipl = 21;
-		ucb->ucb$b_devclass = DC$_BUS;
+		ucb->ucb$b_devclass = ucb->ucb$w_unit ? DC$_MISC : DC$_BUS;
 		ucb->ucb$v_online = 0;
 	}
 }
@@ -42,9 +42,9 @@ driver$init_tables(void)
 	ini_dpt_name(&driver$dpt, "HVDRIVER");
 	ini_dpt_adapt(&driver$dpt, AT$_XBUS);
 	ini_dpt_flags(&driver$dpt, DPT$M_NOUNLOAD);
-	ini_dpt_defunits(&driver$dpt, 1);
-	ini_dpt_maxunits(&driver$dpt, 1);
-	ini_dpt_ucbsize(&driver$dpt, sizeof(UCB));
+	ini_dpt_defunits(&driver$dpt, HV_UNITS);
+	ini_dpt_maxunits(&driver$dpt, HV_UNITS);
+	ini_dpt_ucbsize(&driver$dpt, sizeof(struct hv_unit));
 	ini_dpt_struc_init(&driver$dpt, hv_structure);
 	ini_dpt_struc_reinit(&driver$dpt, hv_reinit);
 	ini_dpt_end(&driver$dpt);

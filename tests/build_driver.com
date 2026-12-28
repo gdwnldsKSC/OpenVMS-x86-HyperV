@@ -10,6 +10,8 @@ $ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + 
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests.driver]vms_driver.obj -
     [.port.vmbus]vms_driver.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.driver]vms_disk.obj -
+    [.port.vmbus]vms_disk.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.driver]vms_controller.obj -
     [.port.vmbus]vms_controller.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.driver]vms_dispatch.obj -
@@ -55,6 +57,7 @@ $! Verify the direct procedure values used by the executive, writable
 $! resident tables and state, and the isolated 8 KiB executable page.
 $ code = "|DRIVER$INIT_TABLES|HV_STRUCTURE|HV_REINIT|HV_CTRLINIT|HV_UNITINIT|HV_START|" + -
     "HV_DISCOVER|VMS_VECTOR_ALLOC|VMS_IRQ_DISPATCH|VMBUS_HANDLE_INTR|HV_VMBUS_CALL|" + -
+    "HV_DISK_UNIT|HV_DISK_SCAN|HV_STORVSC_INQUIRY|HV_STORVSC_READ_CAPACITY|" + -
     "VMBUS_ENUMERATE|VMS_CHILDREN_ATTACH|VMS_CHILDREN_DETACH|HV_STORVSC_CONNECT_VSP|" + -
     "VMBUS_DMA_ALLOC|VMBUS_VMS_START|VMBUS_TRANSPORT_CONNECT|VMBUS_TRANSPORT_DISCONNECT|"
 $ data = "|DRIVER$DPT|DRIVER$DDT|DRIVER$FDT|HV_CONTROLLER|"

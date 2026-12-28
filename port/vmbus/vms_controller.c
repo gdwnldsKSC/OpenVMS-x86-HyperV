@@ -5,6 +5,7 @@
 /* Single XBUS controller, permanently resident once connected. */
 #include "vms_controller.h"
 #include "vms_children.h"
+#include "vms_disk.h"
 #include <adpdef.h>
 #include <busdef.h>
 #include <dcdef.h>
@@ -36,6 +37,8 @@ struct hv_controller {
 	struct vmbus_transport transport;
 	struct vmbus_softc bus;
 	struct vms_children children;
+	struct hv_disks disks;
+	bool scanning;
 	DDB *ddb;
 	UCB *unit;
 	FKB fork;
@@ -128,6 +131,8 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 			memset(v, 0, sizeof(*v));
 		return (SS$_DEVOFFLINE);
 	}
+	sc->disks.ddb = ddb;
+	sc->disks.crb = crb;
 	sc->ddb = ddb;
 	return (SS$_NORMAL);
 }
@@ -139,6 +144,7 @@ rollback(struct hv_controller *sc)
 {
 	if (vms_children_detach(&sc->children))
 		return (EISCONN);
+	hv_disk_abort(&sc->disks);
 	if (sc->transport.owner != NULL && vmbus_transport_disconnect(&sc->bus))
 		return (EISCONN);
 	if (sc->platform.transport != NULL && vmbus_platform_stop(&sc->platform))
@@ -197,7 +203,25 @@ hv_start(int64 fr3, int64 fr4, FKB *fork)
 
 	if (fork != &sc->fork || !atomic_load_acq_32(&sc->busy))
 		return;
-	sc->error = attach(sc);
+	if (!sc->scanning)
+		sc->error = attach(sc);
+	else if (!unit_valid(sc, sc->irq.idb, sc->unit) ||
+	    HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) != 0)
+		sc->error = ENXIO;	/* retain the connection for a VP 0 retry */
+
+	if (!sc->error && sc->children.attached != NULL) {
+		sc->error = hv_disk_scan(&sc->disks, &sc->children.storage);
+		if (!sc->error && sc->disks.next < HV_DISKS) {
+			/* Keep ownership, yielding the fork lock between batches. */
+			sc->scanning = true;
+			mb();
+			queue_fork(0, 0, fork);
+			return;
+		}
+		if (sc->error && sc->error != EISCONN && rollback(sc))
+			sc->error = EISCONN;
+	}
+	sc->scanning = false;
 	sc->ready = sc->error == 0;
 	atomic_store_rel_32(&sc->busy, 0);
 }
@@ -210,6 +234,12 @@ hv_unitinit(IDB *idb, UCB *unit)
 	struct hv_controller *sc = &hv_controller;
 	FKB *fork = &sc->fork;
 
+	if (unit != NULL && unit->ucb$w_unit != 0) {
+		if (unit == sc->unit || !connected(sc, idb, unit->ucb$l_ddb,
+		    unit->ucb$l_crb))
+			return (SS$_DEVOFFLINE);
+		return (hv_disk_unit(&sc->disks, unit));
+	}
 	if (!unit_valid(sc, idb, unit))
 		return (SS$_DEVOFFLINE);
 	if (__ATOMIC_OR_LONG(&sc->busy, 1) != 0)

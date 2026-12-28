@@ -4,7 +4,7 @@
 
 /* Simulated Hyper-V at the hypercall boundary. Exercise the production
  * offer scan, per-frame GPADL, channel open, waits and VSTOR client. */
-#include "storage_peer.h"
+#include "lun_peer.h"
 #include "vms_children.h"
 
 #ifndef VMBUS_PRIVATE_ISR
@@ -13,13 +13,15 @@
 
 enum scenario {
 	NORMAL, EMPTY, FULL, MULTIPLE, REPEATED_ID, REPEATED_DEVICE, NO_MEMORY,
-	CONTACT_TIMEOUT, RETAIN_RINGS
+	CONTACT_TIMEOUT, RETAIN_RINGS, RETAIN_PROBE
 };
 
 static struct {
 	struct vmbus_transport *t;
 	struct peer control;
 	struct storage_peer storage;
+	struct lun_peer lun;
+	bool probing;
 	enum scenario scenario;
 	unsigned allocations, frees, contacts, unloads, extra;
 	uint64_t page[6][FRAME / 8];
@@ -33,6 +35,17 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 	unsigned i;
 
 	CHECK(host.control.offer == 4 && !host.control.reply);
+	if (bytes == FRAME) {
+		CHECK(!dma->vaddr && !host.probing && host.t->owner->primary->ch_opened);
+		host.probing = true;
+		host.lun.pfn = base_pfn + 1024;
+		dma->vaddr = host.lun.page;
+		dma->paddr = host.lun.pfn * FRAME;
+		dma->size = bytes;
+		dma->pages = &host.lun.pfn;
+		dma->page_count = 1;
+		return (0);
+	}
 	CHECK(!dma->vaddr && bytes == sizeof(host.rings) && !host.allocations);
 	if (host.scenario == NO_MEMORY)
 		return (ENOMEM);
@@ -51,6 +64,16 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 void
 hyperv_dma_free(struct hyperv_dma *dma)
 {
+	if (dma->vaddr == host.lun.page) {
+		CHECK(host.probing && !host.unloads);
+		if (host.lun.fail_io)
+			CHECK(!host.t->owner->primary && host.frees == 1);
+		else
+			CHECK(host.lun.inquiries == 128 && host.lun.capacities == 5);
+		host.probing = false;
+		memset(dma, 0, sizeof(*dma));
+		return;
+	}
 	CHECK(dma->vaddr == host.rings && !host.t->owner->primary);
 	CHECK(host.allocations == 1 && !host.frees && !host.unloads);
 	CHECK(!host.control.reply);
@@ -136,7 +159,11 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 	CHECK(input == host.t->input.paddr);
 	if (code == HYPERCALL_SIGNAL_EVENT) {
 		CHECK(word((uint8_t *)post) == 0x123 && !host.frees);
-		CHECK(host_step(&host.storage) == 0);
+		if (host.storage.next == 0) {
+			CHECK(host.probing);
+			CHECK(lun_step(&host.storage, &host.lun) == 0);
+		} else
+			CHECK(host_step(&host.storage) == 0);
 		return (0);
 	}
 	CHECK(code == HYPERCALL_POST_MESSAGE && post->hc_connid == 1);
@@ -148,7 +175,7 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 		break;
 	case 16:
 		CHECK(!host.control.reply);
-		CHECK(host.allocations == host.frees && ++host.unloads == 1);
+		CHECK(!host.probing && host.allocations == host.frees && ++host.unloads == 1);
 		if (host.scenario != CONTACT_TIMEOUT)
 			response(17);
 		break;
@@ -179,6 +206,10 @@ prepare(struct vmbus_transport *t, enum scenario scenario)
 	host.storage.target = 0x0600;
 	host.control.tx_pages = 64;
 	host.control.pages = 128;
+	if (scenario == RETAIN_PROBE) {
+		host.lun.fail_io = true;
+		host.control.fault = WRONG_DISCONNECT;
+	}
 	if (scenario == RETAIN_RINGS) {
 		host.storage.response = REJECT_END;
 		host.control.fault = WRONG_DISCONNECT;
@@ -195,11 +226,12 @@ prepare(struct vmbus_transport *t, enum scenario scenario)
 	t->polls = 8;
 }
 
-/* The controller drives three attempts through its registered callbacks. */
+/* The controller drives four attempts through its registered callbacks. */
 void
 child_test_start(struct vmbus_transport *t, unsigned attempt)
 {
-	prepare(t, attempt == 1 ? CONTACT_TIMEOUT : attempt == 2 ? RETAIN_RINGS : NORMAL);
+	prepare(t, attempt == 1 ? CONTACT_TIMEOUT : attempt == 2 ? RETAIN_RINGS :
+	    attempt == 3 ? RETAIN_PROBE : NORMAL);
 }
 
 void
@@ -207,7 +239,7 @@ child_test_stop(struct vmbus_transport *t)
 {
 	CHECK(t == host.t && !t->owner && host.unloads == 1);
 	CHECK(host.allocations == host.frees);
-	if (host.scenario == RETAIN_RINGS)
+	if (host.scenario == RETAIN_RINGS || host.scenario == RETAIN_PROBE)
 		CHECK(strcmp(host.control.trace, "QGSSSSOCDD") == 0);
 	vmbus_rxbr_deinit(&host.storage.rx);
 	vmbus_txbr_deinit(&host.storage.tx);
@@ -230,11 +262,14 @@ child_test_stage(unsigned attempt)
 	}
 	CHECK(!host.unloads && host.allocations == 1 && bus->primary);
 	CHECK(host.storage.accepted == 0x0600 && host.storage.calls == 5);
-	if (attempt == 2) {
+	if (attempt == 2 || attempt == 3) {
+		if (attempt == 3)
+			CHECK(host.probing && host.lun.inquiries == 2 && host.lun.capacities == 1);
 		CHECK(!bus->primary->ch_opened && bus->primary->ch_bufring_gpadl);
 		CHECK(strcmp(host.control.trace, "QGSSSSOCD") == 0);
 		host.control.fault = OK;
 	} else {
+		CHECK(!host.probing && host.lun.inquiries == 128 && host.lun.capacities == 5);
 		CHECK(bus->primary->ch_opened && bus->event_id == RELID);
 		CHECK(strcmp(host.control.trace, "QGSSSSO") == 0);
 	}

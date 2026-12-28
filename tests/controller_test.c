@@ -4,7 +4,8 @@
 
 /* Stand-ins live in this image only. No executive calls, real interrupts,
  * physical mappings, MSRs or host traffic. Run once for each vector path. */
-#include "vms_controller.h"
+#include "vms_disk.h"
+#include <devdef.h>
 #include <adpdef.h>
 #include <busdef.h>
 #include <dcdef.h>
@@ -45,7 +46,8 @@ static DIDT slot;
 static IDB idb;
 static CRB crb;
 static DDB ddb;
-static UCB unit;
+static struct hv_unit slots[HV_UNITS];
+#define unit (*(UCB *)&slots[0])
 static ADP adapter;
 static FKB *pending;
 static bool hyperv;
@@ -152,12 +154,64 @@ vmbus_platform_stop(struct vmbus_platform *p)
 	return (0);
 }
 
+static void
+register_disk(unsigned n)
+{
+	UCB *u = (UCB *)&slots[n];
+
+	u->ucb$w_unit = n;
+	u->ucb$w_size = sizeof(slots[n]);
+	u->ucb$l_ddb = &ddb;
+	u->ucb$l_crb = &crb;
+	driver$dpt.dpt$ps_init_pd(&crb, &ddb, &idb, NULL, u);
+	CHECK(u->ucb$b_devclass == DC$_MISC && !u->ucb$v_online);
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, u) & 1);
+}
+
+static void
+check_disks(void)
+{
+	unsigned n;
+
+	for (n = 1; n < HV_UNITS; n++) {
+		UCB *u = (UCB *)&slots[n];
+		const struct storvsc_lun *dev = slots[n].lun;
+		DT_UCB *disk = &slots[n].disk;
+
+		CHECK(u->ucb$w_unit == n && u->ucb$l_ddb == &ddb && u->ucb$l_crb == &crb);
+		CHECK(!u->ucb$v_online && !u->ucb$v_valid);
+		CHECK(!(u->ucb$l_devchar & (DEV$M_AVL | DEV$M_ODV | DEV$M_MNT)));
+		if (n != 1 && n != 5 && n != 128) {
+			CHECK(!dev && u->ucb$b_devclass == DC$_MISC);
+			continue;
+		}
+		CHECK(dev && dev->target_id == (n - 1) / 64 && dev->lun == (n - 1) % 64);
+		CHECK(u->ucb$b_devclass == DC$_DISK && u->ucb$b_devtype == DT$_GENERIC_DK);
+		CHECK(u->ucb$w_devbufsiz == 512 && disk->ucb$l_maxbcnt == 128 * 1024);
+		CHECK((u->ucb$l_devchar & (DEV$M_SWL | DEV$M_IDV)) == (DEV$M_SWL | DEV$M_IDV));
+		CHECK(!strcmp(dev->vendor, "Msft") && !strcmp(dev->revision, "1.0"));
+		if (n == 5) {
+			CHECK(dev->type == 5 && dev->removable && dev->block_size == 2048);
+			CHECK(!strcmp(dev->product, "Virtual DVD-ROM"));
+			CHECK(disk->ucb$q_maxblock_64 == 4096);
+		} else if (n == 1) {
+			CHECK(!dev->type && !dev->removable && dev->block_size == 512);
+			CHECK(!strcmp(dev->product, "Virtual Disk") && disk->ucb$q_maxblock_64 == 4096);
+		} else {
+			CHECK(dev->block_size == 4096 && disk->ucb$q_maxblock_64 == 0x180000000ULL);
+		}
+		CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, u) & 1);
+		CHECK(slots[n].lun == dev && !pending);
+	}
+}
+
 int
 main(void)
 {
 	bool discover = getenv("HV_TEST_DISCOVER") != NULL;
 	VEC *vec = (VEC *)&crb.crb$l_intd[0];
 	int status;
+	unsigned n;
 
 	if (!discover)
 		test_vmbus_children();
@@ -165,14 +219,15 @@ main(void)
 	if (!(status & 1))
 		fprintf(stderr, "Table initialization status %08x\n", status);
 	CHECK(status & 1);
-	CHECK(driver$dpt.dpt$w_ucbsize == sizeof(UCB));
-	CHECK(driver$dpt.dpt$w_defunits == 1 && driver$dpt.dpt$w_maxunits == 1);
+	CHECK(driver$dpt.dpt$w_ucbsize == sizeof(struct hv_unit));
+	CHECK(driver$dpt.dpt$w_defunits == 129 && driver$dpt.dpt$w_maxunits == 129);
 	CHECK(driver$dpt.dpt$il_adptype == AT$_XBUS);
 	CHECK(driver$dpt.dpt$l_flags & DPT$M_NOUNLOAD);
 	CHECK(driver$dpt.dpt$ps_init_pd == hv_structure);
 	CHECK(driver$dpt.dpt$ps_reinit_pd == hv_reinit);
 	CHECK(driver$ddt.ddt$ps_ctrlinit_2 == hv_ctrlinit);
 	CHECK(driver$ddt.ddt$ps_unitinit_2 == hv_unitinit);
+	unit.ucb$w_size = sizeof(slots[0]);
 	hv_structure(NULL, NULL, NULL, NULL, NULL);
 	driver$dpt.dpt$ps_init_pd(&crb, &ddb, &idb, NULL, &unit);
 	CHECK(ddb.ddb$ps_ddt == &driver$ddt && unit.ucb$b_devclass == DC$_BUS);
@@ -236,6 +291,9 @@ main(void)
 	CHECK(!CTRL() && !idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd);
 	slot.didt$l_vec = (int)(intptr_t)vec;
 	CHECK(CTRL() && CTRL() && vec->vec$ps_isr_pd == vms_irq_dispatch);
+	for (n = 1; n < HV_DISKS; n++)
+		register_disk(n);
+	CHECK(!queued && !pending);
 	unit.ucb$w_unit = 1;
 	CHECK(!UNIT());
 	unit.ucb$w_unit = 0;
@@ -277,8 +335,37 @@ main(void)
 	run_fork();
 	CHECK(starts == 3 && stops == 2 && frees == 2);
 	child_test_stage(3);
+	CHECK(!slots[1].lun && unit.ucb$b_devclass == DC$_BUS && !pending);
+	CHECK(UNIT());
+	for (n = 0; n < HV_DISKS; n += HV_SCAN_BATCH) {
+		CHECK(!slots[1].lun && pending);
+		if (!discover && n == HV_SCAN_BATCH) {
+			((UCB *)&slots[5])->ucb$v_power = 1;
+			((UCB *)&slots[1])->ucb$l_crb = NULL;
+		}
+		CHECK(UNIT());	/* no duplicate fork between batches */
+		run_fork();
+	}
+	CHECK(starts == 4 && stops == 3 && frees == 3 && !pending);
+	child_test_stage(4);
+	if (!discover) {
+		CHECK(!slots[1].lun && !slots[5].lun);
+		CHECK(!(driver$ddt.ddt$ps_unitinit_2(&idb, &slots[5]) & 1));
+		((UCB *)&slots[5])->ucb$v_power = 0;
+		((UCB *)&slots[1])->ucb$l_crb = &crb;
+		CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &slots[1]) & 1);
+		CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &slots[5]) & 1);
+	} else
+		CHECK(slots[1].lun && slots[5].lun);
+	register_disk(HV_DISKS);	/* last slot arrives after discovery */
+	check_disks();
+	if (!discover) {
+		puts("PASS  sparse SCSI discovery, sense handling, probe retention and retry");
+		puts("PASS  disk ownership revalidation after a controller or power change");
+		puts("PASS  native offline disk UCBs, late unit delivery and 64-bit block counts");
+	}
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
-	CHECK(requests == discover && starts == 3 && allocations == 3);
+	CHECK(requests == discover && starts == 4 && allocations == 4);
 	slot.didt$l_vec = 0;
 	CHECK(!CTRL() && !UNIT());
 	printf("PASS  %s vector, driver tables, fork, contact and StorVSC retry\n",
