@@ -40,6 +40,8 @@ struct hyperv_mon_param {
 	uint16_t	mp_rsvd;
 };
 
+#define VMBUS_SINT_MESSAGE		2
+#define VMBUS_EVTFLAGS_SIZE		256
 #define HYPERV_MSGTYPE_NONE		0
 #define HYPERCALL_STATUS_SUCCESS	0x0000
 #define HYPERCALL_INSUFFICIENT_BUFFERS	0x0013
@@ -66,6 +68,7 @@ typedef char check_mon_size[sizeof(struct hyperv_mon_param) == 8 ? 1 : -1];
  * that VP. poll may pause or advance the test peer. Do not reenter the bus.
  */
 struct vmbus_transport {
+	struct vmbus_intr *intr;
 	struct hyperv_dma msg, event, shared, mnf1, mnf2, input;
 	void *arg;
 	uint64_t (*hypercall)(void *, uint64_t, uint64_t);

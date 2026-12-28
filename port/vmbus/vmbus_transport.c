@@ -28,14 +28,12 @@
 
 /*
  * FreeBSD 14.3 vmbus.c, vmbus_var.h and vmbus_chan.c. Keep the message
- * hypercalls, contact sequence and signal paths. One OpenVMS caller polls
- * the owning VP in place of FreeBSD interrupt tasks and xact wakeups.
+ * hypercalls, contact sequence and signal paths. The OpenVMS worker consumes
+ * messages on the owning VP after an interrupt or bounded poll.
  */
-#include "vmbus_transport.h"
+#include "vmbus_intr.h"
 
-#define VMBUS_SINT_MESSAGE	2
 #define VMBUS_CONNID_MESSAGE	1
-#define VMBUS_EVTFLAGS_SIZE	256
 
 /* Require channel-specific SynIC events and acknowledged unload (Win8.1+). */
 static const uint32_t vmbus_version[] = {
@@ -91,9 +89,10 @@ vmbus_receive_message(void *arg, struct vmbus_message *copy)
 	while (msg->msg_type == HYPERV_MSGTYPE_NONE) {
 		if (left-- == 0)
 			return (ETIMEDOUT);
-		if (t->poll != NULL)
-			t->poll(t->arg);
+		vmbus_intr_wait(t, VMBUS_INTR_MESSAGE);
 	}
+	if (t->intr != NULL)
+		vmbus_clear_bits(&t->intr->pending, VMBUS_INTR_MESSAGE);
 	mb();
 	*copy = *msg;
 	mb();
@@ -161,14 +160,16 @@ vmbus_transport_wait(void *channel)
 	for (;;) {
 		if (*flags & mask)
 			vmbus_clear_bits(flags, mask);
-		if (!vmbus_rxbr_empty(&chan->ch_rxbr))
+		if (!vmbus_rxbr_empty(&chan->ch_rxbr)) {
+			if (t->intr != NULL)
+				vmbus_clear_bits(&t->intr->pending, VMBUS_INTR_CHANNEL);
 			return (0);
+		}
 		if (chan->ch_signal_error != 0)
 			return (chan->ch_signal_error);
 		if (left-- == 0)
 			return (ETIMEDOUT);
-		if (t->poll != NULL)
-			t->poll(t->arg);
+		vmbus_intr_wait(t, VMBUS_INTR_CHANNEL);
 	}
 }
 
@@ -224,6 +225,15 @@ vmbus_valid_pages(struct vmbus_transport *t)
 	return (true);
 }
 
+static void
+vmbus_channel_ready(struct vmbus_channel *chan)
+{
+	struct vmbus_transport *t = chan->ch_vmbus->arg;
+
+	if (t->intr != NULL)
+		vmbus_handle_intr(t->intr);
+}
+
 int
 vmbus_transport_connect(struct vmbus_softc *sc, struct vmbus_transport *t)
 {
@@ -231,10 +241,12 @@ vmbus_transport_connect(struct vmbus_softc *sc, struct vmbus_transport *t)
 	int error;
 
 	if (sc == NULL || t == NULL || t->hypercall == NULL || t->eom == NULL ||
-	    t->polls == 0 || !vmbus_valid_pages(t))
+	    t->polls == 0 || !vmbus_valid_pages(t) ||
+	    (t->intr != NULL && !atomic_load_acq_32(&t->intr->enabled)))
 		return (EINVAL);
 	if (sc->arg != NULL || sc->post != NULL || sc->receive != NULL ||
-	    sc->signal != NULL || sc->primary != NULL || sc->pending.bus != NULL ||
+	    sc->signal != NULL || sc->opened != NULL || sc->primary != NULL ||
+	    sc->pending.bus != NULL ||
 	    t->owner != NULL)
 		return (EBUSY);
 
@@ -247,6 +259,7 @@ vmbus_transport_connect(struct vmbus_softc *sc, struct vmbus_transport *t)
 		t->owner = sc;
 		sc->arg = t;
 		sc->signal = vmbus_signal;
+		sc->opened = vmbus_channel_ready;
 		if (error == EISCONN)
 			return (error);
 		t->version = vmbus_version[i];
@@ -294,6 +307,7 @@ vmbus_transport_disconnect(struct vmbus_softc *sc)
 	t->owner = NULL;
 	t->version = 0;
 	sc->signal = NULL;
+	sc->opened = NULL;
 	sc->arg = NULL;
 	return (0);
 }

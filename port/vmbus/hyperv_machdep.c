@@ -31,6 +31,7 @@
  * Single VP, no timer. Keep the original disabled state for rollback.
  */
 #include "hyperv_machdep.h"
+#include "vmbus_intr.h"
 
 /* hv_x86.c in the kernel, synic_test.c in the user-mode test. */
 uint32_t HV_VMBUS_CPUID(uint32_t, uint32_t);
@@ -41,7 +42,6 @@ void HV_VMBUS_PAUSE(void);
 
 #define RDMSR(msr)		HV_VMBUS_RDMSR(msr)
 #define WRMSR(msr, val)		HV_VMBUS_WRMSR(msr, val)
-#define VMBUS_SINT_MESSAGE	2
 #define HV_REG_ACCESS		0x64	/* SynIC, hypercall MSR and VP index */
 #define HV_CALL_ACCESS		0x30	/* PostMessages and SignalEvents */
 
@@ -55,7 +55,7 @@ hyperv_identify(void)
 {
 	/* Hypervisor present, Microsoft Hv, Hv#1 and partition privileges. */
 	return ((HV_VMBUS_CPUID(1, 2) & 0x80000000U) != 0 &&
-	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 0) >= CPUID_LEAF_HV_FEATURES &&
+	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 0) >= 0x40000005 &&
 	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 1) == 0x7263694d &&
 	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 2) == 0x666f736f &&
 	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 3) == 0x76482074 &&
@@ -126,6 +126,22 @@ synic_pages_valid(struct vmbus_transport *t, uint64_t entry_va, uint64_t entry_g
 	return (true);
 }
 
+/* Preflight for the combined attach path, before enabling the overlay. */
+int
+vmbus_synic_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
+{
+	if (t == NULL || !synic_pages_valid(t, va, gpa))
+		return (EINVAL);
+	if (!hyperv_identify() || RDMSR(MSR_HV_VP_INDEX) != 0)
+		return (ENXIO);
+	if ((RDMSR(MSR_HV_SCONTROL) & MSR_HV_SCTRL_ENABLE) ||
+	    (RDMSR(MSR_HV_SIMP) & MSR_HV_SIMP_ENABLE) ||
+	    (RDMSR(MSR_HV_SIEFP) & MSR_HV_SIEFP_ENABLE) ||
+	    !(RDMSR(MSR_HV_SINT0 + VMBUS_SINT_MESSAGE) & MSR_HV_SINT_MASKED))
+		return (EBUSY);
+	return (0);
+}
+
 int
 vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
     unsigned vector, uint64_t entry_va, uint64_t entry_gpa)
@@ -134,6 +150,9 @@ vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 
 	if (ctx == NULL || t == NULL || vector < 32 || vector > MSR_HV_SINT_VECTOR_MASK ||
 	    !synic_pages_valid(t, entry_va, entry_gpa))
+		return (EINVAL);
+	if (t->intr != NULL && (t->intr->vector != vector ||
+	    !atomic_load_acq_32(&t->intr->enabled)))
 		return (EINVAL);
 	if (ctx->transport != NULL || t->owner != NULL || t->arg != NULL ||
 	    t->hypercall != NULL || t->eom != NULL || t->poll != NULL)
@@ -154,8 +173,9 @@ vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 	    MSR_HV_SIMP_ENABLE | (ctx->saved[SIMP] & MSR_HV_SIMP_RSVD_MASK);
 	ctx->active[SIEFP] = (t->event.paddr & MSR_HV_SIEFP_PGMASK) |
 	    MSR_HV_SIEFP_ENABLE | (ctx->saved[SIEFP] & MSR_HV_SIEFP_RSVD_MASK);
-	ctx->active[SINT] = vector | MSR_HV_SINT_AUTOEOI |
-	    (ctx->saved[SINT] & MSR_HV_SINT_RSVD_MASK);
+	ctx->active[SINT] = vector | (ctx->saved[SINT] & MSR_HV_SINT_RSVD_MASK);
+	if (t->intr == NULL || t->intr->ops->auto_eoi)
+		ctx->active[SINT] |= MSR_HV_SINT_AUTOEOI;
 	ctx->active[SCONTROL] = MSR_HV_SCTRL_ENABLE |
 	    (ctx->saved[SCONTROL] & MSR_HV_SCTRL_RSVD_MASK);
 

@@ -106,7 +106,7 @@ vmbus_dma_alloc(struct vmbus_transport *t)
 
 	if (t == NULL)
 		return (EINVAL);
-	if (t->owner != NULL || t->hypercall != NULL)
+	if (t->owner != NULL || t->hypercall != NULL || t->intr != NULL)
 		return (EBUSY);
 	{
 		struct hyperv_dma *pages[] = {
@@ -130,7 +130,7 @@ vmbus_dma_free(struct vmbus_transport *t)
 {
 	if (t == NULL)
 		return (EINVAL);
-	if (t->owner != NULL || t->hypercall != NULL)
+	if (t->owner != NULL || t->hypercall != NULL || t->intr != NULL)
 		return (EBUSY);
 	hyperv_dma_free(&t->input);
 	hyperv_dma_free(&t->mnf2);

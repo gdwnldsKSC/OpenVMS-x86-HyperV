@@ -71,10 +71,12 @@ struct hyperv_synic {
 
 /* Read-only CPUID check. No MSRs, guest ID changes or hypercalls. */
 bool hyperv_identify(void);
+int vmbus_synic_probe(struct vmbus_transport *, uint64_t, uint64_t);
 
 /*
  * Keep the caller pinned to VP 0 for all operations. Supply a registered
- * AutoEOI interrupt vector and the existing kernel hypercall page mapping.
+ * interrupt vector and the existing kernel hypercall page mapping. If no
+ * dispatcher is bound, the caller supplies a dedicated AutoEOI vector.
  * Start with a zeroed context, transport and six wired pages. EISCONN
  * retains the pages and vector until teardown succeeds.
  */

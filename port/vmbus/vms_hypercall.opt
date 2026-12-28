@@ -1,0 +1,2 @@
+! Dedicated initialized RX page. Keep this in the resident driver image.
+PSECT_ATTR=HV_CALL_PAGE,PAGE,EXE,NOWRT,SOLITARY

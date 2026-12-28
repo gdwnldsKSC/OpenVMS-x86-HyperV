@@ -52,7 +52,9 @@ struct vmbus_softc {
 	int (*post)(void *, const void *, size_t);
 	int (*receive)(void *, struct vmbus_message *);
 	void (*signal)(struct vmbus_channel *);
+	void (*opened)(struct vmbus_channel *);
 	struct vmbus_channel *primary;
+	volatile uint32_t event_id;	/* ISR uses the ID, never a channel pointer */
 	uint32_t vmbus_gpadl;
 	struct vmbus_msghc pending;
 };

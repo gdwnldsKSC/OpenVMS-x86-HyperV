@@ -5,16 +5,55 @@
  * Synthetic GPAs are above 4 GiB. No privileged instructions in this peer.
  */
 #include "channel_peer.h"
-#include "vmbus_transport.h"
+#include "vmbus_intr.h"
 
 struct transport_peer {
 	struct peer control;
 	struct vmbus_transport t;
+	struct vmbus_intr intr;
+	void (*handler)(void *);
+	unsigned wakes;
 	uint64_t pages[6][FRAME / 8];
 	unsigned target, contacts, attempts, unloads, polls, eoms, signals;
 	unsigned monitor, transient;
 	bool lost_contact, bad_contact, lost_unload, fail_unload, fail_signal;
 };
+
+static int
+bind_vector(void *arg, void (*handler)(void *), void *cookie, unsigned *vector)
+{
+	struct transport_peer *host = arg;
+
+	CHECK(cookie == &host->intr);
+	host->handler = handler;
+	*vector = 0x91;
+	return (0);
+}
+
+static int
+unbind_vector(void *arg, unsigned vector)
+{
+	struct transport_peer *host = arg;
+
+	CHECK(vector == 0x91 && host->handler != NULL);
+	host->handler = NULL;
+	return (0);
+}
+
+static void
+notify(void *arg)
+{
+	((struct transport_peer *)arg)->wakes++;
+}
+
+static const struct vmbus_intr_ops ops = { bind_vector, unbind_vector, notify, NULL, true };
+
+static void
+inject(struct transport_peer *host)
+{
+	if (host->handler != NULL)
+		host->handler(&host->intr);
+}
 
 static void
 publish(struct transport_peer *host)
@@ -28,10 +67,14 @@ publish(struct transport_peer *host)
 		msg.msg_data[188] = host->monitor;
 		msg.msg_data[189] = 1;
 	}
+	/* Deliver a channel event together with the host's OPEN reply. */
+	if (word(msg.msg_data) == 6 && host->handler != NULL)
+		put((uint8_t *)host->pages[1] + 516, 0x21);
 	memcpy(slot + 16, msg.msg_data, msg.msg_dsize);
 	slot[4] = msg.msg_dsize;
 	slot[5] = host->control.reply != 0;
 	put(slot, 1);
+	inject(host);
 }
 
 static void
@@ -65,6 +108,7 @@ response(struct transport_peer *host, unsigned type, unsigned size)
 	put(slot + 16, type);
 	slot[4] = size;
 	put(slot, 1);
+	inject(host);
 }
 
 static uint64_t
@@ -165,6 +209,11 @@ exchange(struct transport_peer *host, unsigned monitor)
 	int length = sizeof(bytes);
 
 	setup(host);
+	if (monitor) {
+		host->t.hypercall = NULL;
+		CHECK(vmbus_intr_setup(&host->intr, &host->t, &ops, host) == 0);
+		host->t.hypercall = hypercall;
+	}
 	host->monitor = monitor;
 	host->target = 0x30000;
 	host->transient = 2;
@@ -173,6 +222,8 @@ exchange(struct transport_peer *host, unsigned monitor)
 	CHECK(vmbus_transport_connect(&sc, &host->t) == EBUSY);
 	CHECK(vmbus_scan(&sc, &storage, &ch) == 0 && host->eoms == 3);
 	CHECK(ch.ch_id == RELID && ch.ch_connid == 0x123);
+	if (monitor)
+		CHECK(host->wakes > 0 && host->intr.pending == 0);
 	CHECK(vmbus_transport_disconnect(&sc) == EBUSY);
 	ch.ch_vcpuid = VP;
 	rings.cbr = malloc(4 * FRAME);
@@ -183,6 +234,10 @@ exchange(struct transport_peer *host, unsigned monitor)
 	CHECK(strcmp(host->control.trace, "Q") == 0);
 	ch.ch_vcpuid = 0;
 	CHECK(vmbus_chan_open_br(&ch, &rings, NULL, 0, NULL, NULL) == 0);
+	if (monitor) {
+		CHECK(word(flags) == 1 && host->intr.pending == VMBUS_INTR_CHANNEL);
+		vmbus_intr_wait(&host->t, VMBUS_INTR_CHANNEL);
+	}
 
 	put(shared, 2);
 	put(trigger, 4);
@@ -204,8 +259,13 @@ exchange(struct transport_peer *host, unsigned monitor)
 	iov.iov_base = (char *)packet;
 	iov.iov_len = sizeof(packet);
 	CHECK(vmbus_txbr_write(&tx, &iov, 1, &signal) == 0);
+	if (monitor) {
+		put(flags, 0x21);
+		inject(host);
+		CHECK(word(flags) == 1 && host->intr.pending == VMBUS_INTR_CHANNEL);
+	}
 	vmbus_txbr_set_pending_snd_sz(&tx, FRAME - 32);
-	CHECK(vmbus_transport_wait(&ch) == 0);
+	CHECK(vmbus_transport_wait(&ch) == 0 && host->intr.pending == 0);
 	host->fail_signal = true;
 	CHECK(vmbus_chan_recv(&ch, bytes, &length, &id) == 0);
 	CHECK(id == 1 && length == 8 && word(bytes) == 0xabcdef);
@@ -220,6 +280,10 @@ exchange(struct transport_peer *host, unsigned monitor)
 	CHECK(strcmp(host->control.trace, "QGOCD") == 0);
 	CHECK(vmbus_transport_disconnect(&sc) == 0);
 	CHECK(host->unloads == 1 && sc.arg == NULL && host->t.owner == NULL);
+	if (monitor) {
+		host->t.hypercall = NULL;
+		CHECK(vmbus_intr_teardown(&host->intr) == 0);
+	}
 }
 
 static void

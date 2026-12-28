@@ -194,6 +194,12 @@ vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
 
 	if (status == 0) {
 		chan->ch_opened = true;
+		if (sc->primary == chan) {
+			atomic_store_rel_32(&sc->event_id, chan->ch_id);
+			/* An event may have arrived with the OPEN reply. */
+			if (sc->opened != NULL)
+				sc->opened(chan);
+		}
 		return (0);
 	}
 
@@ -427,6 +433,8 @@ vmbus_chan_close_direct(struct vmbus_channel *chan)
 		    chan->ch_id, error);
 		return (EISCONN);
 	}
+	if (sc->primary == chan)
+		atomic_store_rel_32(&sc->event_id, 0);
 	chan->ch_opened = false;
 
 disconnect:

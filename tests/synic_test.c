@@ -5,7 +5,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
-#include "hyperv_machdep.h"
+#include "vmbus_platform.h"
 
 #ifndef VMBUS_USER_TEST
 #error Build this test separately from the kernel register operations
@@ -19,7 +19,7 @@
 static uint64_t regs[256], old[256];
 static unsigned reads, writes, calls, pauses, ignore, ignore_next;
 static uint32_t vendor, features, rights, iface;
-static uint32_t order[32];
+static uint32_t order[96];
 
 #define ENTRY_VA  0xffffffff90000000ULL
 #define ENTRY_GPA 0x0000000a12345000ULL
@@ -56,9 +56,9 @@ HV_VMBUS_RDMSR(uint32_t msr)
 void
 HV_VMBUS_WRMSR(uint32_t msr, uint64_t value)
 {
-	CHECK((msr & 0xffffff00) == 0x40000000 && writes < 32);
+	CHECK((msr & 0xffffff00) == 0x40000000 && writes < 96);
 	msr &= 255;
-	CHECK(msr == 0x80 || msr == 0x82 || msr == 0x83 || msr == 0x84 || msr == 0x92);
+	CHECK(msr == 0 || msr == 1 || msr == 0x80 || msr == 0x82 || msr == 0x83 || msr == 0x84 || msr == 0x92);
 	order[writes++] = msr;
 	if (writes != ignore && writes != ignore_next)
 		regs[msr] = value;
@@ -77,6 +77,82 @@ HV_VMBUS_CALL(uint64_t entry, uint64_t code, uint64_t gpa)
 	CHECK(code == 0x5c || code == 0x5d);
 	calls++;
 	return (0);
+}
+
+/* Check ordering across the page, vector and SynIC, including a failed
+ * vector drain. This fake dispatcher owns EOI. */
+static int bound, fail_unbind;
+
+static int
+bind_test(void *arg, void (*isr)(void *), void *cookie, unsigned *vector)
+{
+	CHECK(!bound && !(regs[0x80] & 1));
+	CHECK(isr == vmbus_handle_intr && cookie == arg);
+	bound = 1;
+	*vector = 0xb1;
+	return (0);
+}
+
+static int
+unbind_test(void *arg, unsigned vector)
+{
+	CHECK(bound && vector == 0xb1 && (regs[0x92] & 0x10000));
+	CHECK(!(regs[0x80] & 1) && (regs[1] & 1));
+	if (fail_unbind)
+		return (EIO);
+	bound = 0;
+	return (0);
+}
+
+static void
+notify_test(void *arg)
+{
+	CHECK(0);
+}
+
+static void
+platform_test(struct vmbus_transport *t)
+{
+	static const struct vmbus_intr_ops ops = {
+		bind_test, unbind_test, notify_test, NULL, false
+	};
+	struct vmbus_platform platform = { 0 };
+	struct vmbus_softc bus = { 0 };
+	unsigned before;
+
+	t->polls = 8;
+	regs[0] = 0x7abc010902040001ULL;
+	regs[1] = 0x4000;
+	memcpy(old, regs, sizeof(regs));
+	before = writes;
+#define START() vmbus_platform_start(&platform, t, &ops, &platform.intr, ENTRY_VA, ENTRY_GPA, 0)
+	regs[2] = 1;
+	CHECK(START() == ENXIO && !bound && writes == before);
+	regs[2] = 0;
+	t->input.paddr = ENTRY_GPA;
+	CHECK(START() == EINVAL && !bound && writes == before);
+	t->input.paddr = INPUT_GPA;
+	regs[0x80] |= 1;
+	CHECK(START() == EBUSY && !bound && writes == before);
+	regs[0x80] = old[0x80];
+
+	/* A failed SynIC install unwinds the vector and overlay too. */
+	ignore = writes + 4;
+	CHECK(START() == EIO && !bound && platform.transport == NULL);
+	CHECK(memcmp(regs, old, sizeof(regs)) == 0);
+	before = writes;
+	CHECK(START() == 0 && START() == EBUSY && bound);
+	CHECK(regs[0x92] == 0xb1 && order[before] == 1 && regs[1] == (ENTRY_GPA | 1));
+	t->owner = &bus;
+	CHECK(vmbus_platform_stop(&platform) == EBUSY && bound);
+	t->owner = NULL;
+	fail_unbind = 1;
+	CHECK(vmbus_platform_stop(&platform) == EISCONN && bound);
+	CHECK(regs[1] == (ENTRY_GPA | 1) && t->intr != NULL && !t->intr->enabled);
+	fail_unbind = 0;
+	CHECK(vmbus_platform_stop(&platform) == 0 && !bound);
+	CHECK(memcmp(regs, old, sizeof(regs)) == 0 && t->intr == NULL);
+	puts("PASS  vector, hypercall page and SynIC startup, EOI selection and cleanup");
 }
 
 int
@@ -179,5 +255,6 @@ main(void)
 	CHECK(SETUP() == EIO && t.hypercall == NULL);
 	CHECK(memcmp(regs, old, sizeof(regs)) == 0);
 	puts("PASS  SynIC feature gates, VP ownership, setup and rollback");
+	platform_test(&t);
 	return EXIT_SUCCESS;
 }
