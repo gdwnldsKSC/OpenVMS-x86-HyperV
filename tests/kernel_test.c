@@ -230,7 +230,7 @@ test_contact(struct vmbus_transport *t)
 	return (error);
 }
 
-/* Exercise the same executive copy as a direct QIO using disjoint
+/* Exercise both executive copy directions for direct QIO using disjoint
  * regions of our own nonpaged allocation. No caller address is mapped. */
 static int
 test_copy(uint8_t *base)
@@ -259,6 +259,16 @@ test_copy(uint8_t *base)
 			goto out;
 	for (i = 0; i < LENGTH; i++)
 		if (dst[PREFIX + i] != (uint8_t)(i + (i >> 9)))
+			goto out;
+	/* Reverse the direction into a guarded, freshly cleared system
+	 * buffer. The source extent and its offset are unchanged. */
+	memset(src - 1, 0x5a, LENGTH + 2);
+	moved = 0;
+	status = ioc$move_from_user(src, LENGTH, ext, PREFIX, &moved);
+	if (!(status & 1) || moved != LENGTH || src[-1] != 0x5a || src[LENGTH] != 0x5a)
+		goto out;
+	for (i = 0; i < LENGTH; i++)
+		if (src[i] != (uint8_t)(i + (i >> 9)) || src[i] != dst[PREFIX + i])
 			goto out;
 	error = 0;
 out:
@@ -356,7 +366,7 @@ main(void)
 	puts("PASS  live DIDT layout, private vector grants, conflicts and reuse");
 	puts("PASS  CRB dispatch, route ownership, interrupt drain and rebind");
 	puts("PASS  StorVSC ring mapping with 128 distinct nonpaged frames");
-	puts("PASS  executive 128 KiB IOBD copy with offset and guard bytes");
+	puts("PASS  executive 128 KiB IOBD copies in both directions with offset and guards");
 	puts("PASS  CPU-bound kernel IOBD mapping, SINT2 loopback and release");
 	return (EXIT_SUCCESS);
 }

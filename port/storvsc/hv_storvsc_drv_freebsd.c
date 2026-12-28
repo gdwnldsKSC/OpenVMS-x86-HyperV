@@ -29,7 +29,7 @@
  */
 
 /*
- * FreeBSD 14.3 hv_storvsc_drv_freebsd.c, primary channel and data-in requests.
+ * FreeBSD 14.3 hv_storvsc_drv_freebsd.c, primary channel and SCSI requests.
  * OpenVMS supplies caller-owned rings and a synchronous wait.
  */
 #include "storvsc.h"
@@ -366,7 +366,7 @@ storvsc_xferbuf_prepare(struct hv_storvsc_request *reqp,
 static void
 create_storvsc_request(struct hv_storvsc_request *reqp,
     const struct storvsc_lun *dev, const void *cdb, uint8_t cdb_len,
-    int hv_storvsc_use_win8ext_flags)
+    enum storvsc_request_type direction, int hv_storvsc_use_win8ext_flags)
 {
 	reqp->vstor_packet.u.vm_srb.port = dev->port;
 	reqp->vstor_packet.u.vm_srb.path_id = dev->path_id;
@@ -381,10 +381,10 @@ create_storvsc_request(struct hv_storvsc_request *reqp,
 		reqp->vstor_packet.u.vm_srb.win8_extension.srb_flags |=
 			SRB_FLAGS_DISABLE_SYNCH_TRANSFER;
 	}
-	reqp->vstor_packet.u.vm_srb.data_in = READ_TYPE;
+	reqp->vstor_packet.u.vm_srb.data_in = direction;
 	if (hv_storvsc_use_win8ext_flags) {
 		reqp->vstor_packet.u.vm_srb.win8_extension.srb_flags |=
-			SRB_FLAGS_DATA_IN;
+			direction == WRITE_TYPE ? SRB_FLAGS_DATA_OUT : SRB_FLAGS_DATA_IN;
 	}
 }
 
@@ -479,8 +479,9 @@ hv_storvsc_on_iocompletion(struct storvsc_softc *sc,
 }
 
 static int
-storvsc_data_in(struct storvsc_softc *sc, const struct storvsc_lun *dev,
-    struct storvsc_io *io, const void *cdb, uint8_t cdb_len, uint64_t length)
+storvsc_data(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, enum storvsc_request_type direction,
+    const void *cdb, uint8_t cdb_len, uint64_t length)
 {
 	struct hv_storvsc_request request;
 	struct vstor_packet reply;
@@ -497,7 +498,8 @@ storvsc_data_in(struct storvsc_softc *sc, const struct storvsc_lun *dev,
 	ret = storvsc_xferbuf_prepare(&request, io, (uint32_t)length);
 	if (ret != 0)
 		return (ret);
-	create_storvsc_request(&request, dev, cdb, cdb_len, vmscsi_size_delta == 0);
+	create_storvsc_request(&request, dev, cdb, cdb_len, direction,
+	    vmscsi_size_delta == 0);
 	io->result.residual = (uint32_t)length;
 	ret = hv_storvsc_io_request(sc, &request);
 	if (ret != 0)
@@ -542,7 +544,7 @@ hv_storvsc_inquiry(struct storvsc_softc *sc, struct storvsc_lun *dev,
 		return (EINVAL);
 	inq_len = io->length < 96 ? io->length : 96;
 	scsi_inquiry(&cmd, inq_len);
-	ret = storvsc_data_in(sc, dev, io, &cmd, sizeof(cmd), inq_len);
+	ret = storvsc_data(sc, dev, io, READ_TYPE, &cmd, sizeof(cmd), inq_len);
 	if (ret != 0)
 		return (ret);
 
@@ -579,7 +581,7 @@ hv_storvsc_read_capacity(struct storvsc_softc *sc, struct storvsc_lun *dev,
 		return (EINVAL);
 	dev->blocks = dev->block_size = 0;
 	scsi_read_capacity(&cmd);
-	ret = storvsc_data_in(sc, dev, io, &cmd, sizeof(cmd), sizeof(capacity));
+	ret = storvsc_data(sc, dev, io, READ_TYPE, &cmd, sizeof(cmd), sizeof(capacity));
 	if (ret != 0)
 		return (ret);
 	if (io->result.residual != 0)
@@ -596,9 +598,10 @@ hv_storvsc_read_capacity(struct storvsc_softc *sc, struct storvsc_lun *dev,
 	return (0);
 }
 
-int
-hv_storvsc_read_10(struct storvsc_softc *sc, const struct storvsc_lun *dev,
-    struct storvsc_io *io, uint32_t lba, uint32_t blocks)
+static int
+storvsc_rw_10(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, uint32_t lba, uint32_t blocks,
+    enum storvsc_request_type direction)
 {
 	struct scsi_rw_10 cmd;
 	int ret;
@@ -606,14 +609,32 @@ hv_storvsc_read_10(struct storvsc_softc *sc, const struct storvsc_lun *dev,
 	if (io == NULL)
 		return (EINVAL);
 	memset(&io->result, 0, sizeof(io->result));
-	if (dev == NULL || blocks == 0 || blocks > UINT16_MAX ||
+	if (dev == NULL || (direction != READ_TYPE && direction != WRITE_TYPE))
+		return (EINVAL);
+	if (direction == WRITE_TYPE && dev->type != 0)
+		return (EOPNOTSUPP);
+	if (blocks == 0 || blocks > UINT16_MAX ||
 	    dev->block_size == 0 || (uint64_t)lba + blocks > dev->blocks ||
 	    blocks - 1 > UINT32_MAX - lba)
 		return (EINVAL);
-	scsi_read_10(&cmd, lba, (uint16_t)blocks);
-	ret = storvsc_data_in(sc, dev, io, &cmd, sizeof(cmd),
+	scsi_read_write_10(&cmd, direction == READ_TYPE, lba, (uint16_t)blocks);
+	ret = storvsc_data(sc, dev, io, direction, &cmd, sizeof(cmd),
 	    (uint64_t)blocks * dev->block_size);
 	if (ret != 0)
 		return (ret);
 	return (io->result.residual == 0 ? 0 : EIO);
+}
+
+int
+hv_storvsc_read_10(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, uint32_t lba, uint32_t blocks)
+{
+	return (storvsc_rw_10(sc, dev, io, lba, blocks, READ_TYPE));
+}
+
+int
+hv_storvsc_write_10(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, uint32_t lba, uint32_t blocks)
+{
+	return (storvsc_rw_10(sc, dev, io, lba, blocks, WRITE_TYPE));
 }

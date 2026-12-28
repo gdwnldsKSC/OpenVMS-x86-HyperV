@@ -30,7 +30,7 @@
  */
 
 /* FreeBSD 14.3 sys/cam/scsi/scsi_all.c. The caller supplies the CDB
- * directly in place of a CAM CCB. Only standard data-in commands. */
+ * directly in place of a CAM CCB. */
 #include <string.h>
 #include "scsi_all.h"
 
@@ -49,11 +49,12 @@ scsi_read_capacity(struct scsi_read_capacity *scsi_cmd)
 	scsi_cmd->opcode = READ_CAPACITY;
 }
 
-/* Ten-byte read branch of scsi_read_write. */
+/* Ten-byte branch of scsi_read_write. */
 void
-scsi_read_10(struct scsi_rw_10 *scsi_cmd, uint32_t lba, uint16_t block_count)
+scsi_read_write_10(struct scsi_rw_10 *scsi_cmd, int read, uint32_t lba,
+    uint16_t block_count)
 {
-	scsi_cmd->opcode = READ_10;
+	scsi_cmd->opcode = read ? READ_10 : WRITE_10;
 	scsi_cmd->byte2 = 0;
 	scsi_ulto4b(lba, scsi_cmd->addr);
 	scsi_cmd->reserved = 0;

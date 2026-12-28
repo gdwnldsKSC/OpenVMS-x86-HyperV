@@ -15,7 +15,7 @@
  * Ported to run under 386BSD by Julian Elischer (julian@tfs.com) Sept 1992
  */
 
-/* FreeBSD 14.3 sys/cam/scsi/scsi_all.h, read-only CDB subset. */
+/* FreeBSD 14.3 sys/cam/scsi/scsi_all.h, disk CDB subset. */
 #ifndef VMS_SCSI_ALL_H
 #define VMS_SCSI_ALL_H
 
@@ -59,6 +59,7 @@ struct scsi_read_capacity_data
 #define	INQUIRY			0x12
 #define	READ_CAPACITY		0x25
 #define	READ_10			0x28
+#define	WRITE_10		0x2A
 #define	SHORT_INQUIRY_LENGTH	36
 #define	SCSI_STATUS_OK			0x00
 #define	SCSI_STATUS_CHECK_COND		0x02
@@ -95,6 +96,6 @@ scsi_4btoul(const uint8_t *bytes)
 
 void scsi_inquiry(struct scsi_inquiry *, uint16_t);
 void scsi_read_capacity(struct scsi_read_capacity *);
-void scsi_read_10(struct scsi_rw_10 *, uint32_t, uint16_t);
+void scsi_read_write_10(struct scsi_rw_10 *, int, uint32_t, uint16_t);
 
 #endif /* VMS_SCSI_ALL_H */

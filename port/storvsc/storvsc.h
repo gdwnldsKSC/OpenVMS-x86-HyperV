@@ -70,13 +70,16 @@ struct storvsc_io {
 	struct storvsc_result result;
 };
 
-/* One synchronous data-in command at a time. EISCONN requires a close
- * retry before releasing the mapping. Only consume data on success. */
+/* One synchronous command at a time. EISCONN requires a close retry
+ * before releasing the mapping. Never replay an unconfirmed write. */
 int hv_storvsc_inquiry(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
 int hv_storvsc_read_capacity(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
 int hv_storvsc_read_10(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint32_t lba, uint32_t blocks);
+/* Direct-access disks only. Supply complete SCSI blocks in the mapping. */
+int hv_storvsc_write_10(struct storvsc_softc *, const struct storvsc_lun *,
     struct storvsc_io *, uint32_t lba, uint32_t blocks);
 
 #endif /* VMS_STORVSC_H */

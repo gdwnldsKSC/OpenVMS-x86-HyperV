@@ -68,9 +68,16 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 	ucb->ucb$w_cylinders = cylinders > 65535 ? 65535 : cylinders;
 	ucb->ucb$w_devbufsiz = VMS_BLOCK;
 	ucb->ucb$b_devtype = DT$_GENERIC_DK;
-	ucb->ucb$l_devchar &= ~DEV$M_ODV;
 	ucb->ucb$l_devchar |= DEV$M_RND | DEV$M_DIR | DEV$M_FOD |
-	    DEV$M_SHR | DEV$M_IDV | DEV$M_SWL;
+	    DEV$M_SHR | DEV$M_IDV;
+	/* Advertise output only for direct-access disks. Preserve any
+	 * existing software write lock set during configuration. */
+	if (unit->lun->type == 0)
+		ucb->ucb$l_devchar |= DEV$M_ODV;
+	else {
+		ucb->ucb$l_devchar &= ~DEV$M_ODV;
+		ucb->ucb$l_devchar |= DEV$M_SWL;
+	}
 	ucb->ucb$b_devclass = DC$_DISK;
 	ucb->ucb$l_devchar |= DEV$M_AVL;
 	mb();
@@ -93,7 +100,7 @@ hv_disk_unit(struct hv_disks *set, UCB *ucb)
 		return (SS$_DEVOFFLINE);
 	slot = &set->slot[n - 1];
 	if (ucb->ucb$v_online || (slot->unit == unit && unit->lun != NULL))
-		return (hv_read_target(ucb) == set ? SS$_NORMAL : SS$_DEVOFFLINE);
+		return (hv_qio_target(ucb) == set ? SS$_NORMAL : SS$_DEVOFFLINE);
 	if (!available(set, ucb, n))
 		return (SS$_DEVOFFLINE);
 	if (slot->unit == NULL) {
@@ -109,7 +116,7 @@ hv_disk_unit(struct hv_disks *set, UCB *ucb)
 /* Only current sense describes this command. Do not classify short,
  * deferred or unknown errors as missing LUNs. */
 static bool
-sense_is(const struct storvsc_result *r, unsigned key, unsigned asc)
+sense_is(const struct storvsc_result *r, unsigned key, unsigned asc, int ascq)
 {
 	const uint8_t *s = r->sense;
 
@@ -118,9 +125,9 @@ sense_is(const struct storvsc_result *r, unsigned key, unsigned asc)
 	switch (s[0] & 0x7f) {
 	case 0x70:
 		return (r->sense_len >= 14 && s[7] >= 6 && (s[2] & 15) == key &&
-		    s[12] == asc && s[13] == 0);
+		    s[12] == asc && (ascq < 0 || s[13] == ascq));
 	case 0x72:
-		return ((s[1] & 15) == key && s[2] == asc && s[3] == 0);
+		return ((s[1] & 15) == key && s[2] == asc && (ascq < 0 || s[3] == ascq));
 	default:
 		return (false);
 	}
@@ -145,7 +152,12 @@ hv_disk_error(struct hv_disks *set, struct hv_unit *unit,
 			if (slot->unit && slot->unit->lun == &slot->lun)
 				offline((UCB *)slot->unit);
 		}
-	} else if (error == ENXIO || sense_is(result, 2, 0x3a) || sense_is(result, 6, 0x28)) {
+	} else if (sense_is(result, 7, 0x27, -1)) {
+		/* Current DATA PROTECT, all write-protection qualifiers. */
+		((UCB *)unit)->ucb$l_devchar |= DEV$M_SWL;
+		return (SS$_WRITLCK);
+	} else if (error == ENXIO || sense_is(result, 2, 0x3a, 0) ||
+	    sense_is(result, 6, 0x28, 0)) {
 		offline((UCB *)unit);
 		return (SS$_MEDOFL);
 	}
@@ -164,7 +176,7 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 	dev.lun = set->next % HV_LUNS;
 	memset(io->data, 0, INQUIRY_BYTES);
 	error = hv_storvsc_inquiry(stor, &dev, io);
-	if (error == ENXIO || (error == EIO && sense_is(&io->result, 5, 0x25)))
+	if (error == ENXIO || (error == EIO && sense_is(&io->result, 5, 0x25, 0)))
 		return (0);
 	if (error)
 		return (error);
@@ -174,7 +186,7 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 	}
 	memset(io->data, 0, INQUIRY_BYTES);
 	error = hv_storvsc_read_capacity(stor, &dev, io);
-	if (error == EIO && sense_is(&io->result, 2, 0x3a)) {
+	if (error == EIO && sense_is(&io->result, 2, 0x3a, 0)) {
 		set->empty++;
 		return (0);
 	}
@@ -210,8 +222,8 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 		if (error)
 			return (error);
 		set->max_transfer = stor->hs_props.max_transfer_bytes;
-		if (set->max_transfer > HV_MAX_READ)
-			set->max_transfer = HV_MAX_READ;
+		if (set->max_transfer > HV_MAX_IO)
+			set->max_transfer = HV_MAX_IO;
 		set->max_transfer &= ~(VMS_BLOCK - 1);
 	}
 	error = hyperv_dma_io(&set->probe, 0, INQUIRY_BYTES, &io);
@@ -226,9 +238,9 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 		hyperv_dma_free(&set->probe);
 		if (!set->found)
 			return (0);
-		/* One primary channel, one outstanding READ(10). Allow one
+		/* One primary channel, one outstanding command. Allow one
 		 * extra frame for the two edges of an unaligned request. */
-		error = hyperv_dma_alloc(&set->read, HV_MAX_READ + VMBUS_PAGE_SIZE);
+		error = hyperv_dma_alloc(&set->data, HV_MAX_IO + VMBUS_PAGE_SIZE);
 		if (error)
 			return (error);
 		set->storage = stor;
@@ -248,8 +260,8 @@ hv_disk_abort(struct hv_disks *set)
 	unsigned i;
 
 	atomic_store_rel_32(&set->enabled, 0);
-	if (set->read.vaddr)
-		hyperv_dma_free(&set->read);
+	if (set->data.vaddr)
+		hyperv_dma_free(&set->data);
 	set->storage = NULL;
 	if (set->probe.vaddr)
 		hyperv_dma_free(&set->probe);

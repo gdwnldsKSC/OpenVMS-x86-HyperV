@@ -2,7 +2,7 @@
  * Copyright (c) 2026, gdwnldsKSC
  */
 
-/* Unit zero controls XBUS. Only discovered disks accept direct read requests. */
+/* Unit zero controls XBUS. Only discovered disks accept direct I/O. */
 #include "vms_disk.h"
 #include <adpdef.h>
 #include <ssdef.h>
@@ -51,12 +51,14 @@ driver$init_tables(void)
 	ini_dpt_end(&driver$dpt);
 	ini_ddt_ctrlinit(&driver$ddt, hv_ctrlinit);
 	ini_ddt_unitinit(&driver$ddt, hv_unitinit);
-	ini_ddt_start(&driver$ddt, hv_read_start);
+	ini_ddt_start(&driver$ddt, hv_qio_start);
 	ini_ddt_end(&driver$ddt);
-	ini_fdt_act(&driver$fdt, IO$_READLBLK, hv_read_fdt, DIRECT_64);
-	ini_fdt_act(&driver$fdt, IO$_READPBLK, hv_read_fdt, DIRECT_64);
-	ini_fdt_act(&driver$fdt, IO$_PACKACK, hv_read_fdt, DIRECT);
-	ini_fdt_act(&driver$fdt, IO$_AVAILABLE, hv_read_fdt, DIRECT);
+	ini_fdt_act(&driver$fdt, IO$_READLBLK, hv_qio_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_READPBLK, hv_qio_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_WRITELBLK, hv_qio_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_WRITEPBLK, hv_qio_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_PACKACK, hv_qio_fdt, DIRECT);
+	ini_fdt_act(&driver$fdt, IO$_AVAILABLE, hv_qio_fdt, DIRECT);
 	ini_fdt_end(&driver$fdt);
 	return (SS$_NORMAL);
 }

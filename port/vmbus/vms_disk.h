@@ -17,7 +17,7 @@
 #define HV_UNITS (1 + HV_DISKS)
 #define HV_SCAN_BATCH 8
 #define VMS_BLOCK 512U
-#define HV_MAX_READ (128U * 1024)
+#define HV_MAX_IO (128U * 1024)
 
 /* The executive supplies the same UCB allocation size for all units.
  * Only a confirmed disk or optical unit has an associated LUN. */
@@ -37,7 +37,7 @@ struct hv_disks {
 	DDB *ddb;
 	CRB *crb;
 	struct hv_slot slot[HV_DISKS];
-	struct hyperv_dma probe, read;
+	struct hyperv_dma probe, data;
 	struct storvsc_softc *storage;
 	CPU *cpu;
 	volatile uint32_t enabled;
@@ -50,9 +50,9 @@ int hv_disk_scan(struct hv_disks *, struct storvsc_softc *);
 void hv_disk_abort(struct hv_disks *);
 int hv_disk_error(struct hv_disks *, struct hv_unit *, const struct storvsc_result *, int);
 struct hv_disks *hv_disk_owner(UCB *);
-struct hv_disks *hv_read_target(UCB *);
-bool hv_read_ready(void);
-int hv_read_fdt(IRP *, PCB *, UCB *, CCB *);
-void hv_read_start(IRP *, UCB *);
+struct hv_disks *hv_qio_target(UCB *);
+bool hv_qio_ready(void);
+int hv_qio_fdt(IRP *, PCB *, UCB *, CCB *);
+void hv_qio_start(IRP *, UCB *);
 
 #endif /* VMS_DISK_H */

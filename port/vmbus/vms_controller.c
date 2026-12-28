@@ -281,7 +281,7 @@ hv_disk_owner(UCB *ucb)
 }
 
 struct hv_disks *
-hv_read_target(UCB *ucb)
+hv_qio_target(UCB *ucb)
 {
 	struct hv_disks *set = &hv_controller.disks;
 
@@ -296,7 +296,7 @@ hv_read_target(UCB *ucb)
 
 /* Only the VP 0 fork may inspect or drive the active transport. */
 bool
-hv_read_ready(void)
+hv_qio_ready(void)
 {
 	struct hv_controller *sc = &hv_controller;
 

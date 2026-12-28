@@ -180,7 +180,7 @@ check_disks(void)
 		DT_UCB *disk = &slots[n].disk;
 
 		CHECK(u->ucb$w_unit == n && u->ucb$l_ddb == &ddb && u->ucb$l_crb == &crb);
-		CHECK(!u->ucb$v_valid && !(u->ucb$l_devchar & (DEV$M_ODV | DEV$M_MNT)));
+		CHECK(!u->ucb$v_valid && !(u->ucb$l_devchar & DEV$M_MNT));
 		if (n != 1 && n != 5 && n != 128) {
 			CHECK(!dev && u->ucb$b_devclass == DC$_MISC);
 			CHECK(!u->ucb$v_online && !(u->ucb$l_devchar & DEV$M_AVL));
@@ -190,7 +190,9 @@ check_disks(void)
 		CHECK(dev && dev->target_id == (n - 1) / 64 && dev->lun == (n - 1) % 64);
 		CHECK(u->ucb$b_devclass == DC$_DISK && u->ucb$b_devtype == DT$_GENERIC_DK);
 		CHECK(u->ucb$w_devbufsiz == 512 && disk->ucb$l_maxbcnt == 128 * 1024);
-		CHECK((u->ucb$l_devchar & (DEV$M_SWL | DEV$M_IDV)) == (DEV$M_SWL | DEV$M_IDV));
+		CHECK(u->ucb$l_devchar & DEV$M_IDV);
+		CHECK((u->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) ==
+		    (n == 5 ? DEV$M_SWL : DEV$M_ODV));
 		CHECK(!strcmp(dev->vendor, "Msft") && !strcmp(dev->revision, "1.0"));
 		if (n == 5) {
 			CHECK(dev->type == 5 && dev->removable && dev->block_size == 2048);
@@ -364,7 +366,7 @@ main(void)
 	if (!discover) {
 		puts("PASS  sparse SCSI discovery, sense handling, probe retention and retry");
 		puts("PASS  disk ownership revalidation after a controller or power change");
-		puts("PASS  native read-only disk UCBs, late unit delivery and 64-bit block counts");
+		puts("PASS  native disk UCBs, optical write lock, late delivery and 64-bit block counts");
 	}
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
 	CHECK(requests == discover && starts == 4 && allocations == 4);
