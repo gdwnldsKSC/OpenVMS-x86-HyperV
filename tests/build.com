@@ -3,17 +3,26 @@ $! Copyright (c) 2026, gdwnldsKSC
 $! Run from the repository root on OpenVMS x86-64.
 $ on warning then exit $status
 $ options = "/standard=relaxed/define=VMBUS_USER_TEST" + -
-    "/include=([.port.include],[.port.vmbus],[.tests]," + -
+    "/include=([.port.include],[.port.vmbus],[.port.storvsc],[.tests]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests]vmbus_br.obj [.port.vmbus]vmbus_br.c
 $ cc 'options' /object=[.tests]vmbus.obj [.port.vmbus]vmbus.c
 $ cc 'options' /object=[.tests]vmbus_chan.obj [.port.vmbus]vmbus_chan.c
+$ cc 'options' /object=[.tests]hv_storvsc_drv_freebsd.obj -
+    [.port.storvsc]hv_storvsc_drv_freebsd.c
+$ cc 'options' /object=[.tests]channel_peer.obj [.tests]channel_peer.c
+$ cc 'options' /object=[.tests]storvsc_test.obj [.tests]storvsc_test.c
 $ cc 'options' /object=[.tests]ring_test.obj [.tests]ring_test.c
 $ cc 'options' /object=[.tests]channel_test.obj [.tests]channel_test.c
 $ link/executable=[.tests]ring_test.exe -
     [.tests]ring_test.obj,[.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]channel_test.exe -
-    [.tests]channel_test.obj,[.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+    [.tests]channel_test.obj,[.tests]channel_peer.obj, -
+    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+$ link/executable=[.tests]storvsc_test.exe -
+    [.tests]storvsc_test.obj,[.tests]channel_peer.obj,[.tests]hv_storvsc_drv_freebsd.obj, -
+    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ run [.tests]ring_test.exe
 $ run [.tests]channel_test.exe
+$ run [.tests]storvsc_test.exe
 $ exit $status
