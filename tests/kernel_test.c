@@ -19,6 +19,9 @@
 #include "vms_dispatch.h"
 #include "storvsc.h"
 
+int test_vector_install(struct vms_irq *, CRB *, IDB *);
+int test_vector_remove(struct vms_irq *, CRB *, IDB *);
+
 /* All controller records in this test are private to the kernel call.
  * Nothing is connected to the VM's interrupt controller. */
 struct test_irq {
@@ -94,7 +97,7 @@ test_route(struct test_irq *v)
 		return (EIO);
 	vec->vec$ps_isr_pd = NULL;
 
-	if (vms_irq_install(irq, crb, idb, &route) ||
+	if (test_vector_install(irq, crb, idb) ||
 	    vec->vec$ps_isr_pd != vms_irq_dispatch ||
 	    vec->vec$ps_isr_code != (void *)vms_irq_dispatch ||
 	    irq->ops.auto_eoi || idb->idb$ps_auxstruc != irq)
@@ -216,7 +219,8 @@ test_contact(struct vmbus_transport *t)
 	if (vms_irq_remove(irq) != EBUSY || v.idb.idb$ps_auxstruc != &v.crb)
 		return (EIO);
 	v.idb.idb$ps_auxstruc = irq;
-	if (irq->wake || vms_irq_remove(irq) || v.idb.idb$ps_auxstruc != NULL ||
+	if (irq->wake || test_vector_remove(irq, &v.crb, &v.idb) ||
+	    v.idb.idb$ps_auxstruc != NULL ||
 	    v.vec->vec$ps_isr_pd != NULL || v.vec->vec$ps_isr_code != NULL ||
 	    v.vec->vec$l_idb != &v.idb)
 		error = EIO;
@@ -306,6 +310,7 @@ main(void)
 		fprintf(stderr, "Kernel mapping test failed with status %08X\n", status);
 		return (status);
 	}
+	puts("PASS  live DIDT layout, private vector grants, conflicts and reuse");
 	puts("PASS  CRB dispatch, route ownership, interrupt drain and rebind");
 	puts("PASS  CPU-bound kernel IOBD mapping, SINT2 loopback and release");
 	return (EXIT_SUCCESS);

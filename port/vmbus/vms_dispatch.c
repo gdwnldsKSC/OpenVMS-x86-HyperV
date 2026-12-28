@@ -11,7 +11,8 @@
 #include <crbdef.h>
 #include <idbdef.h>
 #include <vecdef.h>
-#include "vms_dispatch.h"
+#include "vms_vector.h"
+#include <didtdef.h>
 
 #ifndef VMBUS_KERNEL
 #error Build with the OpenVMS executive interfaces
@@ -57,7 +58,11 @@ owns_entry(struct vms_irq *irq)
 {
 	VEC *vec = first_vector(irq->crb);
 
-	return (vec->vec$l_idb == irq->idb &&
+	return ((irq->allocation == NULL ||
+	    (irq->route.vector == irq->allocation->route.vector &&
+	    irq->route.scb_offset == irq->allocation->route.scb_offset &&
+	    vms_vector_owned(irq->allocation, irq->crb, irq->idb))) &&
+	    vec->vec$l_idb == irq->idb &&
 	    irq->idb->idb$ps_auxstruc == irq &&
 	    vec->vec$ps_isr_pd == vms_irq_dispatch &&
 	    vec->vec$ps_isr_code == (void *)vms_irq_dispatch);
@@ -156,7 +161,7 @@ vms_irq_install(struct vms_irq *irq, CRB *crb, IDB *idb,
 
 	if (!valid_address(irq) || !valid_address(crb) || !valid_address(idb) ||
 	    !valid_address((void *)vms_irq_dispatch) || route == NULL ||
-	    route->vector < 32 || route->vector >= 255 ||
+	    route->vector < DIDT$K_MIN_DEV_VEC || route->vector > DIDT$K_MAX_DEV_VEC ||
 	    route->scb_offset == 0 || (route->scb_offset & 15) != 0)
 		return (EINVAL);
 	if (irq->crb != NULL || !dedicated(crb, idb, route->scb_offset))
@@ -172,6 +177,7 @@ vms_irq_install(struct vms_irq *irq, CRB *crb, IDB *idb,
 	irq->ops.wait = wait_irq;
 	irq->ops.auto_eoi = false;
 	irq->route = *route;
+	irq->allocation = NULL;
 	irq->crb = crb;
 	irq->idb = idb;
 	irq->gate = IRQ_CLOSED;

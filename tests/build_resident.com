@@ -6,6 +6,8 @@ $ if f$search("[.tests]resident.dir") .eqs. "" then create/directory [.tests.res
 $ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + -
     "/instruction=nofloat/pointer_size=32/names=shortened/extern_model=strict_refdef" + -
     "/first_include=[.port.vmbus]vms_resident.h/include=([.port.include],[.port.vmbus])"
+$ cc 'options' /object=[.tests.resident]vms_vector.obj -
+    [.port.vmbus]vms_vector.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.resident]vms_dispatch.obj -
     [.port.vmbus]vms_dispatch.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.resident]vmbus_intr.obj [.port.vmbus]vmbus_intr.c
@@ -22,6 +24,8 @@ $ first = 0
 $ last = 0
 $ entry = 0
 $ handler = 0
+$ allocator = 0
+$ platform = 0
 $ lo = 0
 $ hi = 0
 $ open/read mapfile [.tests.resident]hvirq_check.map
@@ -31,6 +35,8 @@ $ line = f$edit(record,"UPCASE,TRIM,COMPRESS")
 $ name = f$element(0," ",line)
 $ value = f$element(1," ",line)
 $ if f$locate("DECC$SHR",line) .lt. f$length(line) then goto bad
+$ if name .eqs. "VMS_TEST_NEXT_VECTOR" then goto bad
+$ if (name .eqs. "IRQ$$GET_NEXT_VECTOR") .and. (f$element(2," ",line) .eqs. "SYS$PLATFORM_SUPPORT") then platform = 1
 $ if value .eqs. "LOAD"
 $ then
 $   if (lo .ne. 0) .and. (hi .eq. 0) then hi = f$integer("%X"+f$element(3," ",line))
@@ -41,10 +47,11 @@ $ then
 $   first = f$integer("%X"+value)
 $   last = f$integer("%X"+f$element(2," ",line))
 $ endif
-$ if (name .eqs. "VMS_IRQ_DISPATCH") .or. (name .eqs. "VMBUS_HANDLE_INTR")
+$ if (name .eqs. "VMS_IRQ_DISPATCH") .or. (name .eqs. "VMBUS_HANDLE_INTR") .or. (name .eqs. "VMS_VECTOR_ALLOC")
 $ then
 $   if f$extract(8,3,value) .nes. "-RC" then goto bad
 $   address = f$integer("%X"+f$extract(0,8,value))
+$   if name .eqs. "VMS_VECTOR_ALLOC" then allocator = address
 $   if name .eqs. "VMS_IRQ_DISPATCH" then entry = address
 $   if name .eqs. "VMBUS_HANDLE_INTR" then handler = address
 $ endif
@@ -53,7 +60,9 @@ $ done:
 $ if (lo .eq. 0) .or. (first .lt. lo) .or. (last .ge. hi) then goto bad
 $ if (entry .lt. first) .or. (entry .gt. last) then goto bad
 $ if (handler .lt. first) .or. (handler .gt. last) then goto bad
+$ if (allocator .lt. first) .or. (allocator .gt. last) .or. (.not. platform) then goto bad
 $ close mapfile
+$ write sys$output "PASS  resident vector allocator linked to SYS$PLATFORM_SUPPORT"
 $ write sys$output "PASS  resident ISR and SINT2 handler with direct entry points"
 $ exit 1
 $ bad:

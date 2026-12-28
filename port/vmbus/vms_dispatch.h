@@ -8,6 +8,7 @@
 
 struct _crb;
 struct _idb;
+struct vms_vector;
 
 /*
  * One dedicated, direct interrupt route supplied by the controller owner.
@@ -29,6 +30,7 @@ struct vms_irq {
 	struct _crb *crb;
 	struct _idb *idb;
 	struct vms_irq_route route;
+	const struct vms_vector *allocation;
 	volatile uint32_t gate;
 	volatile uint32_t wake;
 	void (*handler)(void *);

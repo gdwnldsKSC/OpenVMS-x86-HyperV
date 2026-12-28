@@ -33,6 +33,10 @@ $ cc 'options' /object=[.tests.kernel]hv_storvsc_drv_freebsd.obj -
     [.port.storvsc]hv_storvsc_drv_freebsd.c
 $! The private dispatcher must reject real controller addresses.
 $ private = options - "/define=VMBUS_KERNEL" + "/define=(VMBUS_KERNEL,VMBUS_PRIVATE_ISR)"
+$ cc 'private' /object=[.tests.kernel]vms_vector.obj -
+    [.port.vmbus]vms_vector.c+sys$library:sys$lib_c.tlb/library
+$ cc 'private' /object=[.tests.kernel]vector_test.obj -
+    [.tests]vector_test.c+sys$library:sys$lib_c.tlb/library
 $ cc 'private' /object=[.tests.kernel]vms_dispatch.obj -
     [.port.vmbus]vms_dispatch.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.kernel]kernel_test.obj -
@@ -47,6 +51,22 @@ $ link/sysexe/full/map=[.tests.kernel]kernel_test.map -
     [.tests.kernel]scsi_all.obj,[.tests.kernel]hv_storvsc_drv_freebsd.obj, -
     [.tests.kernel]vmbus_intr.obj,[.tests.kernel]vmbus_platform.obj, -
     [.tests.kernel]hyperv_x86.obj,[.tests.kernel]vms_affinity.obj, -
+    [.tests.kernel]vms_vector.obj,[.tests.kernel]vector_test.obj, -
     [.tests.kernel]vms_dispatch.obj,[.tests.kernel]vms_hypercall.obj, -
     [.port.vmbus]vms_hypercall.opt/options
-$ exit $status
+$! Fail if a future build resolves the host allocator into the private test.
+$ open/read vector_map [.tests.kernel]kernel_test.map
+$ mock = 0
+$ scan:
+$ read/end=done vector_map line
+$ if f$locate("IRQ$$GET_NEXT_VECTOR",line) .lt. f$length(line) then goto bad
+$ if f$locate("VMS_TEST_NEXT_VECTOR",line) .lt. f$length(line) then mock = 1
+$ goto scan
+$ done:
+$ if .not. mock then goto bad
+$ close vector_map
+$ exit 1
+$ bad:
+$ close vector_map
+$ write sys$error "Cannot verify private vector provider in KERNEL_TEST.MAP"
+$ exit 44
