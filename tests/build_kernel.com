@@ -31,7 +31,12 @@ $ cc 'options' /object=[.tests.kernel]vmbus_chan.obj [.port.vmbus]vmbus_chan.c
 $ cc 'options' /object=[.tests.kernel]scsi_all.obj [.port.storvsc]scsi_all.c
 $ cc 'options' /object=[.tests.kernel]hv_storvsc_drv_freebsd.obj -
     [.port.storvsc]hv_storvsc_drv_freebsd.c
-$ cc 'options' /object=[.tests.kernel]kernel_test.obj [.tests]kernel_test.c
+$! The private dispatcher must reject real controller addresses.
+$ private = options - "/define=VMBUS_KERNEL" + "/define=(VMBUS_KERNEL,VMBUS_PRIVATE_ISR)"
+$ cc 'private' /object=[.tests.kernel]vms_dispatch.obj -
+    [.port.vmbus]vms_dispatch.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.kernel]kernel_test.obj -
+    [.tests]kernel_test.c+sys$library:sys$lib_c.tlb/library
 $! Include all kernel objects to check cross-compiler and executive references.
 $ link/sysexe/full/map=[.tests.kernel]kernel_test.map -
     /executable=[.tests.kernel]kernel_test.exe -
@@ -42,5 +47,6 @@ $ link/sysexe/full/map=[.tests.kernel]kernel_test.map -
     [.tests.kernel]scsi_all.obj,[.tests.kernel]hv_storvsc_drv_freebsd.obj, -
     [.tests.kernel]vmbus_intr.obj,[.tests.kernel]vmbus_platform.obj, -
     [.tests.kernel]hyperv_x86.obj,[.tests.kernel]vms_affinity.obj, -
-    [.tests.kernel]vms_hypercall.obj,[.port.vmbus]vms_hypercall.opt/options
+    [.tests.kernel]vms_dispatch.obj,[.tests.kernel]vms_hypercall.obj, -
+    [.port.vmbus]vms_hypercall.opt/options
 $ exit $status

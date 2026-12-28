@@ -3,50 +3,118 @@
  */
 
 /*
- * Fixed-input executive test with a local interrupt dispatcher and peer.
+ * Fixed-input executive test with the driver ISR and a local peer.
  * Only return a condition code. Guest physical addresses stay in the kernel.
  */
+#include <vms_macros.h>
+#include <crbdef.h>
+#include <idbdef.h>
+#include <vecdef.h>
 #include <ssdef.h>
 #include <starlet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "vmbus_platform.h"
 #include "vms_affinity.h"
+#include "vms_dispatch.h"
 #include "storvsc.h"
 
-struct local_vector {
-	void (*handler)(void *);
-	void *cookie;
-	unsigned notifications;
+/* All controller records in this test are private to the kernel call.
+ * Nothing is connected to the VM's interrupt controller. */
+struct test_irq {
+	struct vms_irq irq;
+	CRB crb;
+	IDB idb;
+	VEC *vec;
+	unsigned calls;
+	int status;
 };
 
-static int
-bind_local(void *arg, void (*handler)(void *), void *cookie, unsigned *vector)
-{
-	struct local_vector *v = arg;
-
-	v->handler = handler;
-	v->cookie = cookie;
-	*vector = 0x91;	/* Test only. Nothing is installed in the OS. */
-	return (0);
-}
-
-static int
-unbind_local(void *arg, unsigned vector)
-{
-	struct local_vector *v = arg;
-
-	v->handler = NULL;
-	v->cookie = NULL;
-	return (0);
-}
-
 static void
-notify_local(void *arg)
+deliver(struct test_irq *v)
 {
-	struct local_vector *v = arg;
+	v->vec->vec$ps_isr_pd(v->vec->vec$l_idb, v->idb.idb$l_vector);
+}
 
-	v->notifications++;
+/* Force a detach while the dispatcher still holds the callback cookie. */
+static void
+try_detach(void *arg)
+{
+	struct test_irq *v = arg;
+	struct vms_irq *irq = &v->irq;
+
+	++v->calls;
+	v->status = irq->ops.unbind(irq, irq->route.vector);
+}
+
+static int
+test_route(struct test_irq *v)
+{
+	struct vms_irq *irq = &v->irq;
+	struct vms_irq_route route = { 0x1420, 0x91 };
+	unsigned vector = 0;
+	IDB *idb = &v->idb;
+	CRB *crb = &v->crb;
+	VEC *vec;
+
+	crb->crb$w_size = sizeof(*crb);
+	idb->idb$w_size = sizeof(*idb);
+	idb->idb$l_vector = route.scb_offset;
+	v->vec = vec = (VEC *)&crb->crb$l_intd[0];
+	vec->vec$l_idb = idb;
+	/* Invalid hardware vectors must never be substituted with an SCB offset. */
+	route.vector = 31;
+	if (vms_irq_install(irq, crb, idb, &route) != EINVAL)
+		return (EIO);
+	route.vector = 255;
+	if (vms_irq_install(irq, crb, idb, &route) != EINVAL)
+		return (EIO);
+	route.vector = 0x91;
+	/* Mismatched, shared, indirect and occupied routes stay untouched. */
+	route.scb_offset += 16;
+	if (vms_irq_install(irq, crb, idb, &route) != EBUSY)
+		return (EIO);
+	route.scb_offset -= 16;
+	idb->idb$v_shared_int = 1;
+	if (vms_irq_install(irq, crb, idb, &route) != EBUSY)
+		return (EIO);
+	idb->idb$v_shared_int = 0;
+	idb->idb$v_vle = 1;
+	if (vms_irq_install(irq, crb, idb, &route) != EBUSY)
+		return (EIO);
+	idb->idb$v_vle = 0;
+	idb->idb$ps_auxstruc = crb;
+	if (vms_irq_install(irq, crb, idb, &route) != EBUSY ||
+	    idb->idb$ps_auxstruc != crb || vec->vec$ps_isr_pd != NULL)
+		return (EIO);
+	idb->idb$ps_auxstruc = NULL;
+	vec->vec$ps_isr_pd = vms_irq_dispatch;
+	if (vms_irq_install(irq, crb, idb, &route) != EBUSY ||
+	    vec->vec$ps_isr_pd != vms_irq_dispatch)
+		return (EIO);
+	vec->vec$ps_isr_pd = NULL;
+
+	if (vms_irq_install(irq, crb, idb, &route) ||
+	    vec->vec$ps_isr_pd != vms_irq_dispatch ||
+	    vec->vec$ps_isr_code != (void *)vms_irq_dispatch ||
+	    irq->ops.auto_eoi || idb->idb$ps_auxstruc != irq)
+		return (EIO);
+	deliver(v);
+	if (irq->ops.bind(irq, try_detach, v, &vector) || vector != route.vector ||
+	    irq->ops.bind(irq, try_detach, v, &vector) != EBUSY ||
+	    vms_irq_remove(irq) != EBUSY)
+		return (EIO);
+	vec->vec$ps_isr_pd(idb, idb->idb$l_vector + 16);
+	if (v->calls)
+		return (EIO);
+	deliver(v);
+	if (v->calls != 1 || v->status != EBUSY || irq->cookie != v ||
+	    irq->ops.bind(irq, try_detach, v, &vector) != EBUSY)
+		return (EIO);
+	deliver(v);
+	if (v->calls != 1 || irq->ops.unbind(irq, vector) || irq->cookie != NULL)
+		return (EIO);
+	return (0);
 }
 
 /* Use the actual nonpaged request and message pages. No host can see them. */
@@ -54,7 +122,7 @@ static uint64_t
 post(void *arg, uint64_t code, uint64_t input)
 {
 	struct vmbus_transport *t = arg;
-	struct local_vector *v = t->intr->arg;
+	struct test_irq *v = (struct test_irq *)t->intr->arg;
 	struct hypercall_postmsg_in *hc = t->input.vaddr;
 	struct vmbus_message *msg = (struct vmbus_message *)t->msg.vaddr + 2;
 	const struct vmbus_chanmsg_connect *req = (const void *)hc->hc_data;
@@ -78,8 +146,9 @@ post(void *arg, uint64_t code, uint64_t input)
 	}
 	mb();
 	msg->msg_type = HYPERV_MSGTYPE_CHANNEL;
-	v->handler(v->cookie);
-	return (0);
+	v->irq.wake = 0;
+	deliver(v);
+	return (v->irq.wake && t->intr->pending == VMBUS_INTR_MESSAGE ? 0 : 5);
 }
 
 static void
@@ -91,22 +160,41 @@ no_pending(void *arg)
 static int
 test_contact(struct vmbus_transport *t)
 {
-	const struct vmbus_intr_ops ops = {
-		bind_local, unbind_local, notify_local, NULL, false
-	};
 	struct vmbus_softc bus = { 0 };
 	struct vmbus_intr intr = { 0 };
-	struct local_vector v = { 0 };
+	struct test_irq v = { 0 };
+	struct vms_irq *irq = &v.irq;
+	volatile uint32_t *flags = (volatile uint32_t *)t->event.vaddr + 129;
 	int error;
 
-	error = vmbus_intr_setup(&intr, t, &ops, &v);
+	if (test_route(&v))
+		return (EIO);
+	error = vmbus_intr_setup(&intr, t, &irq->ops, irq);
 	if (error)
 		return (error);
+	/* The primary channel bit and a neighbor share the same SINT2 word. */
+	t->owner = &bus;
+	bus.event_id = 37;
+	*flags = 0x21;
+	deliver(&v);
+	if (*flags != 1 || intr.pending != VMBUS_INTR_CHANNEL || !irq->wake)
+		error = EIO;
+	vmbus_intr_wait(t, VMBUS_INTR_CHANNEL);	/* consume pending */
+	if (intr.pending || !irq->wake)
+		error = EIO;
+	vmbus_intr_wait(t, VMBUS_INTR_CHANNEL);	/* consume the wake */
+	vmbus_intr_wait(t, VMBUS_INTR_CHANNEL);	/* bounded idle wait */
+	if (intr.pending || irq->wake)
+		error = EIO;
+	bus.event_id = 0;
+	t->owner = NULL;
+	*flags = 0;
 	t->arg = t;
 	t->polls = 4;
 	t->hypercall = post;
 	t->eom = no_pending;
-	error = vmbus_transport_connect(&bus, t);
+	if (!error)
+		error = vmbus_transport_connect(&bus, t);
 	if (error == 0) {
 		if (t->version != VMBUS_VERSION_WIN10 || vmbus_dma_free(t) != EBUSY)
 			error = EIO;
@@ -118,9 +206,19 @@ test_contact(struct vmbus_transport *t)
 	t->arg = NULL;
 	t->hypercall = NULL;
 	t->eom = NULL;
-	if (v.notifications != 2 || intr.pending != 0 || vmbus_dma_free(t) != EBUSY)
+	if (intr.pending != 0 || vmbus_dma_free(t) != EBUSY)
 		error = EIO;
-	if (vmbus_intr_teardown(&intr) || v.handler != NULL)
+	if (vmbus_intr_teardown(&intr) || irq->handler != NULL)
+		return (EIO);
+	deliver(&v);
+	/* A new owner must survive a stale removal attempt. */
+	v.idb.idb$ps_auxstruc = &v.crb;
+	if (vms_irq_remove(irq) != EBUSY || v.idb.idb$ps_auxstruc != &v.crb)
+		return (EIO);
+	v.idb.idb$ps_auxstruc = irq;
+	if (irq->wake || vms_irq_remove(irq) || v.idb.idb$ps_auxstruc != NULL ||
+	    v.vec->vec$ps_isr_pd != NULL || v.vec->vec$ps_isr_code != NULL ||
+	    v.vec->vec$l_idb != &v.idb)
 		error = EIO;
 	return (error);
 }
@@ -208,6 +306,7 @@ main(void)
 		fprintf(stderr, "Kernel mapping test failed with status %08X\n", status);
 		return (status);
 	}
+	puts("PASS  CRB dispatch, route ownership, interrupt drain and rebind");
 	puts("PASS  CPU-bound kernel IOBD mapping, SINT2 loopback and release");
 	return (EXIT_SUCCESS);
 }

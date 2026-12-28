@@ -1,0 +1,62 @@
+$! SPDX-License-Identifier: BSD-2-Clause
+$! Copyright (c) 2026, gdwnldsKSC
+$! Link check for the resident dispatcher. Never loads or installs an image.
+$ on warning then exit $status
+$ if f$search("[.tests]resident.dir") .eqs. "" then create/directory [.tests.resident]
+$ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + -
+    "/instruction=nofloat/pointer_size=32/names=shortened/extern_model=strict_refdef" + -
+    "/first_include=[.port.vmbus]vms_resident.h/include=([.port.include],[.port.vmbus])"
+$ cc 'options' /object=[.tests.resident]vms_dispatch.obj -
+    [.port.vmbus]vms_dispatch.c+sys$library:sys$lib_c.tlb/library
+$ cc 'options' /object=[.tests.resident]vmbus_intr.obj [.port.vmbus]vmbus_intr.c
+$ cc 'options' /object=[.tests.resident]vmbus_br.obj [.port.vmbus]vmbus_br.c
+$ clang := $sys$system:clang
+$ clang -c -mno-red-zone -o [.tests.resident]hv_x86.obj [.port.vmbus]hv_x86.c
+$! Direct 32-bit entries avoid P2 procedure trampolines in DEFAULT_CLUSTER.
+$ link/vms_exec/bpage=13/segment_attributes=(code=p0)/nodemand_zero/nosyslib/nouserlibrary -
+    /shareable=[.tests.resident]hvirq_check.exe/map=[.tests.resident]hvirq_check.map/full/cross_reference -
+    sys$library:vms_execlet_lnk.opt/options,[.tests]resident.opt/options
+$ analyze/image/output=[.tests.resident]hvirq_check.lis [.tests.resident]hvirq_check.exe
+$! Confirm both entry points are direct and in the resident code psect.
+$ first = 0
+$ last = 0
+$ entry = 0
+$ handler = 0
+$ lo = 0
+$ hi = 0
+$ open/read mapfile [.tests.resident]hvirq_check.map
+$ scan:
+$ read/end=done mapfile record
+$ line = f$edit(record,"UPCASE,TRIM,COMPRESS")
+$ name = f$element(0," ",line)
+$ value = f$element(1," ",line)
+$ if f$locate("DECC$SHR",line) .lt. f$length(line) then goto bad
+$ if value .eqs. "LOAD"
+$ then
+$   if (lo .ne. 0) .and. (hi .eq. 0) then hi = f$integer("%X"+f$element(3," ",line))
+$   if f$locate("EXECUTABLE,RESIDENT",line) .lt. f$length(line) then lo = f$integer("%X"+f$element(3," ",line))
+$ endif
+$ if name .eqs. "EXEC$NONPAGED_CODE"
+$ then
+$   first = f$integer("%X"+value)
+$   last = f$integer("%X"+f$element(2," ",line))
+$ endif
+$ if (name .eqs. "VMS_IRQ_DISPATCH") .or. (name .eqs. "VMBUS_HANDLE_INTR")
+$ then
+$   if f$extract(8,3,value) .nes. "-RC" then goto bad
+$   address = f$integer("%X"+f$extract(0,8,value))
+$   if name .eqs. "VMS_IRQ_DISPATCH" then entry = address
+$   if name .eqs. "VMBUS_HANDLE_INTR" then handler = address
+$ endif
+$ goto scan
+$ done:
+$ if (lo .eq. 0) .or. (first .lt. lo) .or. (last .ge. hi) then goto bad
+$ if (entry .lt. first) .or. (entry .gt. last) then goto bad
+$ if (handler .lt. first) .or. (handler .gt. last) then goto bad
+$ close mapfile
+$ write sys$output "PASS  resident ISR and SINT2 handler with direct entry points"
+$ exit 1
+$ bad:
+$ close mapfile
+$ write sys$error "Cannot verify resident IRQ placement in HVIRQ_CHECK.MAP"
+$ exit 44
