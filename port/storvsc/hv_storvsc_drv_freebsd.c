@@ -29,13 +29,53 @@
  */
 
 /*
- * FreeBSD 14.3 hv_storvsc_drv_freebsd.c, primary channel initialization.
+ * FreeBSD 14.3 hv_storvsc_drv_freebsd.c, primary channel and data-in requests.
  * OpenVMS supplies caller-owned rings and a synchronous wait in user mode.
  */
 #include "storvsc.h"
+#include "scsi_all.h"
 
 #define nitems(a)	(sizeof(a) / sizeof((a)[0]))
 #define VSTOR_PKT_SIZE	(sizeof(struct vstor_packet) - vmscsi_size_delta)
+
+/*
+ * 33 segments are needed to allow 128KB maxio, in case the data
+ * in the first page is _not_ PAGE_SIZE aligned, e.g.
+ *
+ *     |<----------- 128KB ----------->|
+ *     |                               |
+ *  0  2K 4K    8K   16K   124K  128K  130K
+ *  |  |  |     |     |       |     |  |
+ *  +--+--+-----+-----+.......+-----+--+--+
+ *  |  |  |     |     |       |     |  |  | DATA
+ *  |  |  |     |     |       |     |  |  |
+ *  +--+--+-----+-----+.......------+--+--+
+ *     |  |                         |  |
+ *     | 1|            31           | 1| ...... # of segments
+ */
+#define STORVSC_DATA_SEGCNT_MAX		33
+#define STORVSC_DATA_SEGSZ_MAX		VMBUS_PAGE_SIZE
+#define STORVSC_DATA_SIZE_MAX		\
+	((STORVSC_DATA_SEGCNT_MAX - 1) * STORVSC_DATA_SEGSZ_MAX)
+
+enum storvsc_request_type {
+	WRITE_TYPE,
+	READ_TYPE,
+	UNKNOWN_TYPE
+};
+
+struct storvsc_gpa_range {
+	struct vmbus_gpa_range	gpa_range;
+	uint64_t		gpa_page[STORVSC_DATA_SEGCNT_MAX];
+};
+
+struct hv_storvsc_request {
+	struct vstor_packet		vstor_packet;
+	int				prp_cnt;
+	struct storvsc_gpa_range	prp_list;
+};
+
+typedef char check_prp_pages[offsetof(struct storvsc_gpa_range, gpa_page) == 8 ? 1 : -1];
 
 /* {ba6163d9-04a1-4d29-b605-72e2ffb1dc7f} */
 const struct hyperv_guid gStorVscDeviceType={
@@ -87,7 +127,7 @@ storvsc_next_id(struct storvsc_softc *sc)
 }
 
 /*
- * User-mode counterpart of the semaphore wait and initialization branch
+ * User-mode counterpart of the semaphore wait and completion path
  * of hv_storvsc_on_channel_callback. Check the envelope before chan_recv
  * strips it. The serialized caller is the only reader of this ring.
  */
@@ -290,4 +330,290 @@ hv_storvsc_connect_vsp(struct storvsc_softc *sc, const struct vmbus_chan_br *rin
 	if (ret != 0 && vmbus_chan_close_direct(sc->hs_chan) != 0)
 		return (EISCONN);
 	return (ret);
+}
+
+/* User mode supplies the mapped frames in place of bus_dma segments. */
+static int
+storvsc_xferbuf_prepare(struct hv_storvsc_request *reqp,
+    const struct storvsc_io *io, uint32_t length)
+{
+	struct storvsc_gpa_range *prplist;
+	unsigned i, j, nsegs;
+
+	if (io->pages == NULL || io->offset > VMBUS_PAGE_MASK)
+		return (EINVAL);
+	nsegs = (io->offset + length + VMBUS_PAGE_MASK) >> VMBUS_PAGE_SHIFT;
+	if (nsegs > io->page_count || nsegs > STORVSC_DATA_SEGCNT_MAX)
+		return (EINVAL);
+
+	prplist = &reqp->prp_list;
+	prplist->gpa_range.gpa_len = length;
+	prplist->gpa_range.gpa_ofs = io->offset;
+
+	for (i = 0; i < nsegs; i++) {
+		if (io->pages[i] > (UINT64_MAX >> VMBUS_PAGE_SHIFT))
+			return (EINVAL);
+		for (j = 0; j < i; j++)
+			if (io->pages[i] == io->pages[j])
+				return (EINVAL);
+		prplist->gpa_page[i] = io->pages[i];
+	}
+	reqp->prp_cnt = nsegs;
+	return (0);
+}
+
+/* The caller provides the address and CDB normally taken from a CAM CCB. */
+static void
+create_storvsc_request(struct hv_storvsc_request *reqp,
+    const struct storvsc_lun *dev, const void *cdb, uint8_t cdb_len,
+    int hv_storvsc_use_win8ext_flags)
+{
+	reqp->vstor_packet.u.vm_srb.port = dev->port;
+	reqp->vstor_packet.u.vm_srb.path_id = dev->path_id;
+	reqp->vstor_packet.u.vm_srb.target_id = dev->target_id;
+	reqp->vstor_packet.u.vm_srb.lun = dev->lun;
+
+	reqp->vstor_packet.u.vm_srb.cdb_len = cdb_len;
+	memcpy(&reqp->vstor_packet.u.vm_srb.u.cdb, cdb, cdb_len);
+
+	if (hv_storvsc_use_win8ext_flags) {
+		reqp->vstor_packet.u.vm_srb.win8_extension.time_out_value = 60;
+		reqp->vstor_packet.u.vm_srb.win8_extension.srb_flags |=
+			SRB_FLAGS_DISABLE_SYNCH_TRANSFER;
+	}
+	reqp->vstor_packet.u.vm_srb.data_in = READ_TYPE;
+	if (hv_storvsc_use_win8ext_flags) {
+		reqp->vstor_packet.u.vm_srb.win8_extension.srb_flags |=
+			SRB_FLAGS_DATA_IN;
+	}
+}
+
+static int
+hv_storvsc_io_request(struct storvsc_softc *sc,
+    struct hv_storvsc_request *request)
+{
+	struct vstor_packet *vstor_packet = &request->vstor_packet;
+	struct vmbus_channel *outgoing_channel = sc->hs_chan;
+	int vmscsi_size_delta = sc->vmscsi_size_delta;
+	int sense_buffer_size = sc->sense_buffer_size;
+
+	vstor_packet->flags |= REQUEST_COMPLETION_FLAG;
+
+	vstor_packet->u.vm_srb.length =
+	    sizeof(struct vmscsi_req) - vmscsi_size_delta;
+
+	vstor_packet->u.vm_srb.sense_info_len = sense_buffer_size;
+
+	vstor_packet->u.vm_srb.transfer_len =
+	    request->prp_list.gpa_range.gpa_len;
+
+	vstor_packet->operation = VSTOR_OPERATION_EXECUTESRB;
+
+	return (vmbus_chan_send_prplist(outgoing_channel,
+	    &request->prp_list.gpa_range, request->prp_cnt,
+	    vstor_packet, VSTOR_PKT_SIZE, storvsc_next_id(sc)));
+}
+
+/* A missing or untrustworthy completion cannot be matched to a later I/O.
+ * Retain the mapping for a close retry if teardown was not acknowledged. */
+static int
+storvsc_abort_io(struct storvsc_softc *sc, int error)
+{
+	sc->vmstor_proto_version = VMSTOR_INVALID_PROTOCOL_VERSION;
+	if (vmbus_chan_close_direct(sc->hs_chan) != 0)
+		return (EISCONN);
+	return (error);
+}
+
+static int
+hv_storvsc_on_iocompletion(struct storvsc_softc *sc,
+    const struct vstor_packet *vstor_packet, struct storvsc_result *result)
+{
+	const struct vmscsi_req *vm_srb = &vstor_packet->u.vm_srb;
+	int srb_status;
+
+	if (vstor_packet->operation != VSTOR_OPERATION_COMPLETEIO)
+		return (storvsc_abort_io(sc, EIO));
+	result->vstor_status = vstor_packet->status;
+	if (result->vstor_status != 0)
+		return (EIO);
+
+	if (vm_srb->length != sizeof(*vm_srb) - sc->vmscsi_size_delta ||
+	    vm_srb->transfer_len > result->residual)
+		return (storvsc_abort_io(sc, EIO));
+	result->scsi_status = vm_srb->scsi_status;
+	result->srb_status = vm_srb->srb_status;
+	if (vm_srb->scsi_status == SCSI_STATUS_CHECK_COND &&
+	    (vm_srb->srb_status & SRB_STATUS_AUTOSENSE_VALID)) {
+		if (vm_srb->sense_info_len > sc->sense_buffer_size)
+			return (storvsc_abort_io(sc, EIO));
+		memcpy(result->sense, vm_srb->u.sense_data,
+		    vm_srb->sense_info_len);
+		result->sense_len = vm_srb->sense_info_len;
+	}
+
+	/* Use storvsc_io_done's residual rules without the CAM callbacks. */
+	srb_status = SRB_STATUS(vm_srb->srb_status);
+	if (srb_status == SRB_STATUS_SUCCESS ||
+	    srb_status == SRB_STATUS_DATA_OVERRUN) {
+		result->transferred = vm_srb->transfer_len;
+		result->residual -= vm_srb->transfer_len;
+	}
+	if (vm_srb->scsi_status != SCSI_STATUS_OK)
+		return (EIO);
+	switch (srb_status) {
+	case SRB_STATUS_SUCCESS:
+		return (0);
+	case SRB_STATUS_BUSY:
+		return (EBUSY);
+	case SRB_STATUS_NO_DEVICE:
+	case SRB_STATUS_INVALID_LUN:
+	case SRB_STATUS_INVALID_TARGET_ID:
+		return (ENXIO);
+	case SRB_STATUS_TIMEOUT:
+	case SRB_STATUS_COMMAND_TIMEOUT:
+		return (ETIMEDOUT);
+	default:
+		return (EIO);
+	}
+}
+
+static int
+storvsc_data_in(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, const void *cdb, uint8_t cdb_len, uint64_t length)
+{
+	struct hv_storvsc_request request;
+	struct vstor_packet reply;
+	int vmscsi_size_delta, ret;
+
+	if (sc == NULL || sc->hs_chan == NULL || !sc->hs_chan->ch_opened ||
+	    sc->vmstor_proto_version <= 0 || sc->hs_wait == NULL ||
+	    io->data == NULL || length == 0 || length > io->length ||
+	    length > STORVSC_DATA_SIZE_MAX || length > sc->hs_props.max_transfer_bytes)
+		return (EINVAL);
+
+	vmscsi_size_delta = sc->vmscsi_size_delta;
+	memset(&request, 0, sizeof(request));
+	ret = storvsc_xferbuf_prepare(&request, io, (uint32_t)length);
+	if (ret != 0)
+		return (ret);
+	create_storvsc_request(&request, dev, cdb, cdb_len, vmscsi_size_delta == 0);
+	io->result.residual = (uint32_t)length;
+	ret = hv_storvsc_io_request(sc, &request);
+	if (ret != 0)
+		return (ret);
+
+	ret = storvsc_wait(sc, &reply, VSTOR_PKT_SIZE);
+	if (ret != 0)
+		return (storvsc_abort_io(sc, ret));
+	return (hv_storvsc_on_iocompletion(sc, &reply, &io->result));
+}
+
+static void
+storvsc_inquiry_string(char *dst, const uint8_t *src, size_t length)
+{
+	while (length != 0 && src[length - 1] == ' ')
+		length--;
+	memcpy(dst, src, length);
+	dst[length] = 0;
+}
+
+int
+hv_storvsc_inquiry(struct storvsc_softc *sc, struct storvsc_lun *dev,
+    struct storvsc_io *io)
+{
+	struct scsi_inquiry cmd;
+	uint8_t *resp_buf;
+	uint32_t resp_xfer_len, resp_buf_len, data_len;
+	uint16_t inq_len;
+	int ret;
+
+	if (io == NULL)
+		return (EINVAL);
+	memset(&io->result, 0, sizeof(io->result));
+	if (dev == NULL)
+		return (EINVAL);
+
+	/* A new probe may reuse the record for a different LUN or medium. */
+	dev->type = dev->removable = 0;
+	dev->vendor[0] = dev->product[0] = dev->revision[0] = 0;
+	dev->blocks = dev->block_size = 0;
+	if (io->length < SHORT_INQUIRY_LENGTH)
+		return (EINVAL);
+	inq_len = io->length < 96 ? io->length : 96;
+	scsi_inquiry(&cmd, inq_len);
+	ret = storvsc_data_in(sc, dev, io, &cmd, sizeof(cmd), inq_len);
+	if (ret != 0)
+		return (ret);
+
+	/* As in storvsc_io_done, honor both lengths before reading fields. */
+	resp_buf = io->data;
+	resp_xfer_len = io->result.transferred;
+	resp_buf_len = resp_xfer_len >= 5 ? resp_buf[4] + 5 : 0;
+	data_len = (resp_buf_len < resp_xfer_len) ? resp_buf_len : resp_xfer_len;
+	if (data_len < SHORT_INQUIRY_LENGTH)
+		return (EIO);
+	if ((resp_buf[0] & 0xe0) != 0 || (resp_buf[0] & 0x1f) == 0x1f)
+		return (ENXIO);
+	dev->type = resp_buf[0] & 0x1f;
+	dev->removable = (resp_buf[1] & 0x80) != 0;
+	storvsc_inquiry_string(dev->vendor, resp_buf + 8, 8);
+	storvsc_inquiry_string(dev->product, resp_buf + 16, 16);
+	storvsc_inquiry_string(dev->revision, resp_buf + 32, 4);
+	return (0);
+}
+
+int
+hv_storvsc_read_capacity(struct storvsc_softc *sc, struct storvsc_lun *dev,
+    struct storvsc_io *io)
+{
+	struct scsi_read_capacity cmd;
+	struct scsi_read_capacity_data capacity;
+	uint32_t last, block_size;
+	int ret;
+
+	if (io == NULL)
+		return (EINVAL);
+	memset(&io->result, 0, sizeof(io->result));
+	if (dev == NULL)
+		return (EINVAL);
+	dev->blocks = dev->block_size = 0;
+	scsi_read_capacity(&cmd);
+	ret = storvsc_data_in(sc, dev, io, &cmd, sizeof(cmd), sizeof(capacity));
+	if (ret != 0)
+		return (ret);
+	if (io->result.residual != 0)
+		return (EIO);
+	memcpy(&capacity, io->data, sizeof(capacity));
+	last = scsi_4btoul(capacity.addr);
+	block_size = scsi_4btoul(capacity.length);
+	if (last == UINT32_MAX)
+		return (EOPNOTSUPP);	/* Requires READ CAPACITY(16). */
+	if (block_size == 0)
+		return (EIO);
+	dev->blocks = (uint64_t)last + 1;
+	dev->block_size = block_size;
+	return (0);
+}
+
+int
+hv_storvsc_read_10(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, uint32_t lba, uint32_t blocks)
+{
+	struct scsi_rw_10 cmd;
+	int ret;
+
+	if (io == NULL)
+		return (EINVAL);
+	memset(&io->result, 0, sizeof(io->result));
+	if (dev == NULL || blocks == 0 || blocks > UINT16_MAX ||
+	    dev->block_size == 0 || (uint64_t)lba + blocks > dev->blocks ||
+	    blocks - 1 > UINT32_MAX - lba)
+		return (EINVAL);
+	scsi_read_10(&cmd, lba, (uint16_t)blocks);
+	ret = storvsc_data_in(sc, dev, io, &cmd, sizeof(cmd),
+	    (uint64_t)blocks * dev->block_size);
+	if (ret != 0)
+		return (ret);
+	return (io->result.residual == 0 ? 0 : EIO);
 }

@@ -42,4 +42,41 @@ struct storvsc_softc {
  * retry before the caller can release or reuse the ring memory. */
 int hv_storvsc_connect_vsp(struct storvsc_softc *, const struct vmbus_chan_br *);
 
+/* The caller supplies the SCSI address. INQUIRY fills the identification
+ * fields and READ CAPACITY(10) fills the geometry. Zero before first use. */
+struct storvsc_lun {
+	uint8_t port, path_id, target_id, lun;
+	uint8_t type, removable;
+	char vendor[9], product[17], revision[5];
+	uint32_t block_size;
+	uint64_t blocks;
+};
+
+struct storvsc_result {
+	uint32_t vstor_status, transferred, residual;
+	uint8_t srb_status, scsi_status, sense_len;
+	uint8_t sense[SENSE_BUFFER_SIZE];
+};
+
+/* data points to the first byte of a linear view of the mapped buffer.
+ * pages lists 4 KiB guest frame numbers, offset is within pages[0].
+ * Keep the mapping and buffer alive through completion or channel teardown.
+ * The user-mode peer uses synthetic frames. No addresses are translated here. */
+struct storvsc_io {
+	uint8_t *data;
+	uint32_t length;
+	const uint64_t *pages;
+	uint32_t page_count, offset;
+	struct storvsc_result result;
+};
+
+/* One synchronous data-in command at a time. EISCONN requires a close
+ * retry before releasing the mapping. Only consume data on success. */
+int hv_storvsc_inquiry(struct storvsc_softc *, struct storvsc_lun *,
+    struct storvsc_io *);
+int hv_storvsc_read_capacity(struct storvsc_softc *, struct storvsc_lun *,
+    struct storvsc_io *);
+int hv_storvsc_read_10(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint32_t lba, uint32_t blocks);
+
 #endif /* VMS_STORVSC_H */

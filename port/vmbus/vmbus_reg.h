@@ -145,6 +145,14 @@ struct vmbus_chanpkt {
 
 typedef char vmbus_packet_size[sizeof(struct vmbus_chanpkt) == 16 ? 1 : -1];
 
+struct vmbus_chanpkt_prplist {
+	struct vmbus_chanpkt_hdr cp_hdr;
+	uint32_t	cp_rsvd;
+	uint32_t	cp_range_cnt;
+	struct vmbus_gpa_range cp_range[];
+};
+typedef char check_prp_prefix[sizeof(struct vmbus_chanpkt_prplist) == 24 ? 1 : -1];
+
 /* FreeBSD channel messages use byte packing, including the first PFN. */
 #define VMBUS_CHAN_MAX			2048
 #define HYPERV_MSGTYPE_CHANNEL		1
