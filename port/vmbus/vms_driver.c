@@ -57,6 +57,7 @@ driver$init_tables(void)
 	ini_fdt_act(&driver$fdt, IO$_READPBLK, hv_qio_fdt, DIRECT_64);
 	ini_fdt_act(&driver$fdt, IO$_WRITELBLK, hv_qio_fdt, DIRECT_64);
 	ini_fdt_act(&driver$fdt, IO$_WRITEPBLK, hv_qio_fdt, DIRECT_64);
+	ini_fdt_act(&driver$fdt, IO$_FLUSH, hv_qio_fdt, DIRECT);
 	ini_fdt_act(&driver$fdt, IO$_PACKACK, hv_qio_fdt, DIRECT);
 	ini_fdt_act(&driver$fdt, IO$_AVAILABLE, hv_qio_fdt, DIRECT);
 	ini_fdt_end(&driver$fdt);

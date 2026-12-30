@@ -5,6 +5,7 @@
 /* OpenVMS direct disk I/O. Keep host access confined to resident
  * driver memory. Only the executive handles the caller's address space. */
 #include "vms_disk.h"
+#include "hv_qio.h"
 #include <devdef.h>
 #include <spldef.h>
 #include <dyndef.h>
@@ -16,15 +17,42 @@
 #include <iodef.h>
 #include <ssdef.h>
 
+/* The executive sorts pending IRPs by priority, FIFO within a priority.
+ * Give every request on this UCB the same priority so a flush cannot
+ * pass queued writes, or a later write pass the flush. */
+static int
+enqueue(IRP *irp, UCB *ucb)
+{
+	irp->irp$b_pri = 0;
+	return (exe_std$qiodrvpkt(irp, ucb));
+}
+
+#define AFTER_WRITE (IO$M_FILE_FLUSH | IO$M_BARRIER)
+
+/* The executive can deliver extended write modifiers in the IRP status
+ * bits. BARRIER shares a bit with READ_TO_EOF and is write-only here. */
+static bool
+flush_after(const IRP *irp)
+{
+	return ((irp->irp$l_func & AFTER_WRITE) != 0 ||
+	    irp->irp$v_file_flush || irp->irp$v_barrier);
+}
+
 /* Revalidate the operation at fork IPL as well as in the FDT. A disk
  * can become write-locked while this request waits behind another IRP.
  * These reads and writes never retry, including with INHRETRY set. */
 static int
-check_function(UCB *ucb, unsigned func, bool *writing)
+check_function(UCB *ucb, const IRP *irp, bool *writing)
 {
-	switch (func & ~IO$M_INHRETRY) {
+	unsigned func = irp->irp$l_func;
+
+	if ((func & AFTER_WRITE) && !(func & IO$M_EXFUNC))
+		return (SS$_ILLIOFUNC);
+	switch (func & ~(IO$M_INHRETRY | IO$M_EXFUNC | AFTER_WRITE)) {
 	case IO$_READLBLK:
 	case IO$_READPBLK:
+		if (func & AFTER_WRITE)
+			return (SS$_ILLIOFUNC);
 		*writing = false;
 		break;
 	case IO$_WRITELBLK:
@@ -37,58 +65,78 @@ check_function(UCB *ucb, unsigned func, bool *writing)
 	default:
 		return (SS$_ILLIOFUNC);
 	}
+	if (irp->irp$q_qio_p4 != 0 && irp->irp$q_qio_p4 != HV_QIO_FUA)
+		return (SS$_BADPARAM);
+	if (irp->irp$q_qio_p4 && ((struct hv_unit *)ucb)->lun->type != 0)
+		return (SS$_ILLIOFUNC);
 	return (SS$_NORMAL);
 }
 
 static int
-check_range(const struct hv_unit *unit, uint64_t lbn, uint64_t bytes)
+check_address(UCB *ucb, const IRP *irp, uint64_t bytes, uint64_t *address)
 {
-	uint64_t blocks = unit->disk.ucb$q_maxblock_64;
-
-	if (bytes > unit->disk.ucb$l_maxbcnt || bytes > HV_MAX_IO)
-		return (SS$_BADPARAM);
-	if (lbn >= blocks || bytes > (blocks - lbn) * VMS_BLOCK)
-		return (SS$_IVADDR);
-	return (SS$_NORMAL);
-}
-
-/* Keep the original function code through executive dispatch. Decode P3
- * once, before locking P1. A failed lock can consume the IRP. */
-int
-hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
-{
-	uint64_t bytes = irp->irp$q_qio_p2;
+	uint64_t blocks = ((struct hv_unit *)ucb)->disk.ucb$q_maxblock_64;
 	uint64_t lbn = irp->irp$q_qio_p3;
 	uint32_t cyl, track, sector;
-	bool writing;
-	int status;
 
-	if (hv_qio_target(ucb) == NULL)
-		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
-	/* Queue volume state changes on the same UCB as data requests.
-	 * Neither function has a process buffer or issues a host write. */
-	if (irp->irp$l_func == IO$_PACKACK || irp->irp$l_func == IO$_AVAILABLE) {
-		irp->irp$l_bcnt = 0;
-		return (exe_std$qiodrvpkt(irp, ucb));
-	}
+	if (!blocks)
+		return (SS$_MEDOFL);
 	/* Accept sign-extended longword arguments from 32-bit callers. */
 	if (lbn == (uint64_t)(int32_t)lbn)
 		lbn = (uint32_t)lbn;
-	status = check_function(ucb, irp->irp$l_func, &writing);
-	if (status != SS$_NORMAL)
-		return (exe_std$abortio(irp, pcb, ucb, status));
 	if (irp->irp$v_fcode == IO$_READPBLK || irp->irp$v_fcode == IO$_WRITEPBLK) {
 		cyl = lbn >> 16;
 		track = (lbn >> 8) & 255;
 		sector = lbn & 255;
 		if (lbn > UINT32_MAX || cyl >= ucb->ucb$w_cylinders ||
 		    track >= ucb->ucb$b_tracks || sector >= ucb->ucb$b_sectors)
-			return (exe_std$abortio(irp, pcb, ucb, SS$_IVADDR));
+			return (SS$_IVADDR);
 		lbn = (cyl * ucb->ucb$b_tracks + track) * ucb->ucb$b_sectors + sector;
 	}
-	status = check_range((struct hv_unit *)ucb, lbn, bytes);
+
+	if (bytes > ((struct hv_unit *)ucb)->disk.ucb$l_maxbcnt || bytes > HV_MAX_IO)
+		return (SS$_BADPARAM);
+	if (lbn >= blocks || (bytes + VMS_BLOCK - 1) / VMS_BLOCK > blocks - lbn)
+		return (SS$_IVADDR);
+	if (address)
+		*address = lbn;
+	return (SS$_NORMAL);
+}
+
+/* Capture the medium generation before locking P1. A failed lock can
+ * consume the IRP. While queued, MEDIA holds the generation and P3
+ * retains the original address for validation at fork IPL. */
+int
+hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
+{
+	uint64_t bytes = irp->irp$q_qio_p2;
+	uint32_t generation;
+	bool writing;
+	int status;
+
+	if (hv_qio_target(ucb) == NULL)
+		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
+	generation = atomic_load_acq_32(&((struct hv_unit *)ucb)->generation);
+	/* No buffer to lock for a cache or volume control. */
+	if (irp->irp$l_func == IO$_FLUSH || irp->irp$l_func == IO$_PACKACK ||
+	    irp->irp$l_func == IO$_AVAILABLE) {
+		if (irp->irp$l_func == IO$_FLUSH && ((struct hv_unit *)ucb)->lun->type != 0)
+			return (exe_std$abortio(irp, pcb, ucb, SS$_ILLIOFUNC));
+		irp->irp$q_media = generation;
+		irp->irp$l_bcnt = 0;
+		return (enqueue(irp, ucb));
+	}
+	status = check_function(ucb, irp, &writing);
+	if (status == SS$_NORMAL)
+		status = check_address(ucb, irp, bytes, NULL);
 	if (status != SS$_NORMAL)
 		return (exe_std$abortio(irp, pcb, ucb, status));
+	if (!bytes && writing && flush_after(irp)) {
+		irp->irp$l_bcnt = 0;
+		irp->irp$v_func = 0;
+		irp->irp$q_media = generation;
+		return (enqueue(irp, ucb));
+	}
 	if (!bytes) {
 		irp->irp$l_iost1 = ucb->ucb$v_valid ? SS$_NORMAL : SS$_VOLINV;
 		irp->irp$l_iost2 = 0;
@@ -103,50 +151,73 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 	if (status != SS$_NORMAL)
 		return (status);
 	irp->irp$v_func = !writing;
-	irp->irp$q_media = lbn;
-	return (exe_std$qiodrvpkt(irp, ucb));
+	irp->irp$q_media = generation;
+	return (enqueue(irp, ucb));
+}
+
+/* Wait for a matched non-IMMED completion, including after the last
+ * chunk of a barrier write. Always propagate transport loss first. */
+static int
+flush_disk(struct hv_disks *set, struct hv_unit *unit)
+{
+	struct storvsc_result result;
+	int error, status;
+
+	if (unit->lun->type != 0)
+		return (SS$_ILLIOFUNC);
+	error = hv_storvsc_sync_cache_10(set->storage, unit->lun, &result);
+	if (!error)
+		return (SS$_NORMAL);
+	status = hv_disk_error(set, unit, &result, error);
+	return (status == SS$_DRVERR ? SS$_FLUSHFAIL : status);
 }
 
 /* The DMA offset and the disk offset advance together. Count only
  * whole blocks acknowledged by a matching, successful SCSI response. */
 static int
-command(struct hv_disks *set, struct hv_unit *unit, uint32_t first,
-    uint32_t offset, uint32_t length, bool writing, uint32_t *confirmed)
+command(struct hv_disks *set, struct hv_unit *unit, uint64_t first,
+    uint32_t offset, uint32_t length, bool writing, bool fua, uint32_t *confirmed)
 {
 	struct storvsc_io io = { 0 };
 	const struct storvsc_lun *dev = unit->lun;
-	uint32_t bs = dev->block_size, lba = first + offset / bs;
+	uint32_t bs = dev->block_size, blocks = length / bs;
+	uint64_t lba = first + offset / bs;
+	bool wide;
 	int error;
 
-	if (hyperv_dma_io(&set->data, offset, length, &io))
+	if (!blocks || length % bs || hyperv_dma_io(&set->data, offset, length, &io))
 		return (SS$_DRVERR);
+	/* Check the last native sector as well as the first, per chunk. */
+	wide = lba > UINT32_MAX || blocks > UINT16_MAX || blocks - 1 > UINT32_MAX - lba;
 	if (writing) {
-		error = hv_storvsc_write_10(set->storage, dev, &io, lba, length / bs);
+		error = wide ? hv_storvsc_write_16(set->storage, dev, &io, lba, blocks, fua) :
+		    hv_storvsc_write_10_fua(set->storage, dev, &io, (uint32_t)lba, blocks, fua);
 		if (!io.result.scsi_status)
 			*confirmed += io.result.transferred / bs * bs;
 	} else
-		error = hv_storvsc_read_10(set->storage, dev, &io, lba, length / bs);
+		error = wide ? hv_storvsc_read_16(set->storage, dev, &io, lba, blocks, fua) :
+		    hv_storvsc_read_10_fua(set->storage, dev, &io, (uint32_t)lba, blocks, fua);
 	if (error)
 		return (hv_disk_error(set, unit, &io.result, error));
 	return (SS$_NORMAL);
 }
 
 /* Read just the edge sectors we must preserve. A short user copy must
- * fail before the first WRITE(10), even for a split transfer. */
+ * fail before the first write, even for a split transfer. */
 static int
 stage_write(struct hv_disks *set, struct hv_unit *unit, IRP *irp,
-    uint32_t first, uint32_t skip, uint32_t end)
+    uint64_t first, uint32_t skip, uint32_t end)
 {
 	uint32_t bytes = irp->irp$l_bcnt, bs = unit->lun->block_size;
 	int copied = 0, status;
 
 	if (skip) {
-		status = command(set, unit, first, 0, bs, false, NULL);
+		status = command(set, unit, first, 0, bs, false, false, NULL);
 		if (status != SS$_NORMAL)
 			return (status);
 	}
 	if (skip + bytes < end && (!skip || end > bs)) {
-		status = command(set, unit, first, end - bs, bs, false, NULL);
+		status = command(set, unit, first, end - bs, bs, false, false, NULL);
 		if (status != SS$_NORMAL)
 			return (status);
 	}
@@ -163,11 +234,13 @@ static int
 transfer(struct hv_disks *set, struct hv_unit *unit, IRP *irp, bool writing, int *moved)
 {
 	uint32_t bs = unit->lun->block_size, bytes = irp->irp$l_bcnt;
-	uint64_t start = irp->irp$q_media * VMS_BLOCK;
-	uint32_t first = start / bs, skip = start % bs;
+	uint32_t ratio = bs / VMS_BLOCK;
+	uint64_t first = irp->irp$q_media / ratio;
+	uint32_t skip = (irp->irp$q_media % ratio) * VMS_BLOCK;
 	uint32_t limit = set->max_transfer / bs * bs;
 	uint32_t end = (skip + bytes + bs - 1) / bs * bs;
 	uint32_t offset, chunk, confirmed = 0;
+	bool fua = irp->irp$q_qio_p4 == HV_QIO_FUA;
 	int status;
 
 	if (!bytes || !limit || end > set->data.size || !irp->irp$pq_extent)
@@ -182,7 +255,7 @@ transfer(struct hv_disks *set, struct hv_unit *unit, IRP *irp, bool writing, int
 		chunk = end - offset;
 		if (chunk > limit)
 			chunk = limit;
-		status = command(set, unit, first, offset, chunk, writing, &confirmed);
+		status = command(set, unit, first, offset, chunk, writing, fua, &confirmed);
 		if (writing && confirmed > skip)
 			*moved = confirmed - skip > bytes ? bytes : confirmed - skip;
 		if (status != SS$_NORMAL)
@@ -210,6 +283,7 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 	UCB *ucb = (UCB *)slot->unit;
 	IRP *irp = ucb->ucb$l_irp;
 	struct hv_disks *set;
+	uint64_t lbn;
 	bool writing;
 	int status, moved = 0;
 
@@ -220,19 +294,32 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 		status = SS$_CANCEL;
 	else if (set == NULL || !hv_qio_ready())
 		status = SS$_DEVOFFLINE;
-	else if (irp->irp$l_func == IO$_PACKACK || irp->irp$l_func == IO$_AVAILABLE) {
-		ucb->ucb$v_valid = irp->irp$l_func == IO$_PACKACK;
+	else if (irp->irp$q_media != atomic_load_acq_32(&slot->unit->generation))
+		status = SS$_VOLINV;
+	else if (irp->irp$l_func == IO$_FLUSH)
+		status = ucb->ucb$v_valid ? flush_disk(set, slot->unit) : SS$_VOLINV;
+	else if (irp->irp$l_func == IO$_PACKACK)
+		status = hv_disk_packack(set, slot->unit);
+	else if (irp->irp$l_func == IO$_AVAILABLE) {
 		status = SS$_NORMAL;
+		if (ucb->ucb$v_valid && slot->lun.type == 0)
+			status = flush_disk(set, slot->unit);
+		if (status == SS$_NORMAL)
+			hv_disk_release(slot->unit);
 	} else {
-		status = check_function(ucb, irp->irp$l_func, &writing);
+		status = check_function(ucb, irp, &writing);
 		if (status == SS$_NORMAL && irp->irp$v_func != !writing)
 			status = SS$_ILLIOFUNC;
 		if (status == SS$_NORMAL && !ucb->ucb$v_valid)
 			status = SS$_VOLINV;
 		if (status == SS$_NORMAL)
-			status = check_range(slot->unit, irp->irp$q_media, irp->irp$l_bcnt);
-		if (status == SS$_NORMAL)
+			status = check_address(ucb, irp, irp->irp$l_bcnt, &lbn);
+		if (status == SS$_NORMAL && irp->irp$l_bcnt) {
+			irp->irp$q_media = lbn;
 			status = transfer(set, slot->unit, irp, writing, &moved);
+		}
+		if (status == SS$_NORMAL && writing && flush_after(irp))
+			status = flush_disk(set, slot->unit);
 	}
 	/* The disk IOSB has a 32-bit byte count starting at byte two.
 	 * REQCOM may immediately start another IRP on this same slot. */

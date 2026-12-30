@@ -56,6 +56,8 @@ static unsigned allocations, starts, stops, frees;
 
 void test_vmbus_children(void);
 void test_qio(struct hv_unit *, unsigned *, bool);
+void test_flush_loss(struct hv_unit *);
+void test_sense_loss(struct hv_unit *);
 void child_test_start(struct vmbus_transport *, unsigned);
 void child_test_stop(struct vmbus_transport *);
 void child_test_stage(unsigned);
@@ -181,7 +183,7 @@ check_disks(void)
 
 		CHECK(u->ucb$w_unit == n && u->ucb$l_ddb == &ddb && u->ucb$l_crb == &crb);
 		CHECK(!u->ucb$v_valid && !(u->ucb$l_devchar & DEV$M_MNT));
-		if (n != 1 && n != 5 && n != 128) {
+		if (n != 1 && n != 5 && n != 8 && n != 9 && n != 11 && n != 14 && n != 15 && n != 128) {
 			CHECK(!dev && u->ucb$b_devclass == DC$_MISC);
 			CHECK(!u->ucb$v_online && !(u->ucb$l_devchar & DEV$M_AVL));
 			continue;
@@ -192,17 +194,36 @@ check_disks(void)
 		CHECK(u->ucb$w_devbufsiz == 512 && disk->ucb$l_maxbcnt == 128 * 1024);
 		CHECK(u->ucb$l_devchar & DEV$M_IDV);
 		CHECK((u->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) ==
-		    (n == 5 ? DEV$M_SWL : DEV$M_ODV));
+		    (n == 5 || n == 8 ? DEV$M_SWL : DEV$M_ODV));
 		CHECK(!strcmp(dev->vendor, "Msft") && !strcmp(dev->revision, "1.0"));
-		if (n == 5) {
-			CHECK(dev->type == 5 && dev->removable && dev->block_size == 2048);
+		if (n == 5 || n == 8) {
+			CHECK(dev->type == 5 && dev->removable);
 			CHECK(!strcmp(dev->product, "Virtual DVD-ROM"));
-			CHECK(disk->ucb$q_maxblock_64 == 4096);
+			if (n == 5) {
+				CHECK(dev->block_size == 2048 && disk->ucb$q_maxblock_64 == 4096);
+			} else {
+				CHECK(!dev->blocks && !dev->block_size && !disk->ucb$q_maxblock_64);
+				CHECK(!u->ucb$b_sectors && !u->ucb$b_tracks && !u->ucb$w_cylinders);
+			}
 		} else if (n == 1) {
 			CHECK(!dev->type && !dev->removable && dev->block_size == 512);
 			CHECK(!strcmp(dev->product, "Virtual Disk") && disk->ucb$q_maxblock_64 == 4096);
-		} else {
+		} else if (n == 128) {
 			CHECK(dev->block_size == 4096 && disk->ucb$q_maxblock_64 == 0x180000000ULL);
+		} else {
+			CHECK(!dev->type && !dev->removable);
+			CHECK(u->ucb$b_sectors == 255 && u->ucb$b_tracks == 255);
+			CHECK(u->ucb$w_cylinders == 65535);
+			if (n == 9 || n == 14) {
+				CHECK(dev->block_size == 512);
+				CHECK(dev->blocks == (n == 9 ? 0x100001234ULL : 0x100000000ULL));
+				CHECK(disk->ucb$q_maxblock_64 == dev->blocks);
+			} else {
+				CHECK(dev->block_size == 4096);
+				CHECK(dev->blocks == (n == 11 ? 0x100000044ULL : 0x0100000000000100ULL));
+				CHECK(disk->ucb$q_maxblock_64 ==
+				    (n == 11 ? 0x800000220ULL : 0x0800000000000800ULL));
+			}
 		}
 		CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, u) & 1);
 		CHECK(slots[n].lun == dev && !pending);
@@ -212,7 +233,9 @@ check_disks(void)
 int
 main(void)
 {
-	bool discover = getenv("HV_TEST_DISCOVER") != NULL;
+	bool cache_loss = getenv("HV_TEST_CACHE_LOSS") != NULL;
+	bool sense_loss = getenv("HV_TEST_SENSE_LOSS") != NULL;
+	bool discover = cache_loss || sense_loss || getenv("HV_TEST_DISCOVER") != NULL;
 	VEC *vec = (VEC *)&crb.crb$l_intd[0];
 	int status;
 	unsigned n;
@@ -365,11 +388,23 @@ main(void)
 	check_disks();
 	if (!discover) {
 		puts("PASS  sparse SCSI discovery, sense handling, probe retention and retry");
+		puts("PASS  boot readiness, unit attention retry, explicit sense and empty optical UCB");
 		puts("PASS  disk ownership revalidation after a controller or power change");
+		puts("PASS  READ CAPACITY(16) fallback, exact boundary, unsupported command and UCB overflow");
 		puts("PASS  native disk UCBs, optical write lock, late delivery and 64-bit block counts");
 	}
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
 	CHECK(requests == discover && starts == 4 && allocations == 4);
+	if (sense_loss) {
+		test_sense_loss(slots);
+		puts("PASS  stale REQUEST SENSE completion, retained DMA and primary shutdown");
+		return (EXIT_SUCCESS);
+	}
+	if (cache_loss) {
+		test_flush_loss(slots);
+		puts("PASS  stale flush completion, retained DMA and primary shutdown");
+		return (EXIT_SUCCESS);
+	}
 	test_qio(slots, &vp, discover);
 	slot.didt$l_vec = 0;
 	CHECK(!CTRL() && !UNIT());

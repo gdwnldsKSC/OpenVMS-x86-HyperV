@@ -35,6 +35,21 @@
 #include "scsi_all.h"
 
 void
+scsi_test_unit_ready(struct scsi_test_unit_ready *scsi_cmd)
+{
+	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
+	scsi_cmd->opcode = TEST_UNIT_READY;
+}
+
+void
+scsi_request_sense(struct scsi_request_sense *scsi_cmd, uint8_t dxfer_len)
+{
+	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
+	scsi_cmd->opcode = REQUEST_SENSE;
+	scsi_cmd->length = dxfer_len;
+}
+
+void
 scsi_inquiry(struct scsi_inquiry *scsi_cmd, uint16_t inq_len)
 {
 	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
@@ -49,15 +64,47 @@ scsi_read_capacity(struct scsi_read_capacity *scsi_cmd)
 	scsi_cmd->opcode = READ_CAPACITY;
 }
 
+void
+scsi_read_capacity_16(struct scsi_read_capacity_16 *scsi_cmd, uint32_t rcap_buf_len)
+{
+	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
+	scsi_cmd->opcode = SERVICE_ACTION_IN;
+	scsi_cmd->service_action = SRC16_SERVICE_ACTION;
+	scsi_ulto4b(rcap_buf_len, scsi_cmd->alloc_len);
+}
+
+void
+scsi_synchronize_cache(struct scsi_sync_cache *scsi_cmd, uint32_t begin_lba,
+    uint16_t lb_count)
+{
+	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
+	scsi_cmd->opcode = SYNCHRONIZE_CACHE;
+	scsi_ulto4b(begin_lba, scsi_cmd->begin_lba);
+	scsi_ulto2b(lb_count, scsi_cmd->lb_count);
+}
+
 /* Ten-byte branch of scsi_read_write. */
 void
-scsi_read_write_10(struct scsi_rw_10 *scsi_cmd, int read, uint32_t lba,
-    uint16_t block_count)
+scsi_read_write_10(struct scsi_rw_10 *scsi_cmd, int read, uint8_t byte2,
+    uint32_t lba, uint16_t block_count)
 {
 	scsi_cmd->opcode = read ? READ_10 : WRITE_10;
-	scsi_cmd->byte2 = 0;
+	scsi_cmd->byte2 = byte2;
 	scsi_ulto4b(lba, scsi_cmd->addr);
 	scsi_cmd->reserved = 0;
 	scsi_ulto2b(block_count, scsi_cmd->length);
+	scsi_cmd->control = 0;
+}
+
+/* Sixteen-byte branch of scsi_read_write. */
+void
+scsi_read_write_16(struct scsi_rw_16 *scsi_cmd, int read, uint8_t byte2,
+    uint64_t lba, uint32_t block_count)
+{
+	scsi_cmd->opcode = read ? READ_16 : WRITE_16;
+	scsi_cmd->byte2 = byte2;
+	scsi_u64to8b(lba, scsi_cmd->addr);
+	scsi_cmd->reserved = 0;
+	scsi_ulto4b(block_count, scsi_cmd->length);
 	scsi_cmd->control = 0;
 }

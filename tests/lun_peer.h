@@ -6,11 +6,16 @@
 
 #include "storage_peer.h"
 
+enum lun_phase {
+	LUN_INQUIRY, LUN_READY, LUN_SENSE, LUN_RETRY, LUN_CAPACITY, LUN_CAPACITY16
+};
+
 /* One mapped frame shared by all probes on the serialized primary. */
 struct lun_peer {
 	uint64_t pfn;
 	uint64_t page[4096 / 8];
-	unsigned inquiries, capacities;
+	unsigned inquiries, ready, senses, capacities, wide;
+	enum lun_phase next;
 	bool fail_io;
 };
 
@@ -29,40 +34,55 @@ lun_sense(uint8_t *reply, uint8_t key, uint8_t asc)
 static int
 lun_step(struct storage_peer *storage, struct lun_peer *peer)
 {
-	static const uint8_t inquiry[6] = { 0x12, 0, 0, 0, 36, 0 };
-	static const uint8_t capacity[10] = { 0x25 };
-	static const unsigned media[] = { 0, 4, 7, 8, 127 };
+	/* Expected wire bytes by phase, including zero padding in the SRB. */
+	static const struct {
+		unsigned bytes, length;
+		uint8_t cdb[20];
+	} probes[] = {
+		{ 36, 6, { 0x12, 0, 0, 0, 36, 0 } },
+		{ 0, 6, { 0 } },
+		{ 18, 6, { 3, 0, 0, 0, 18, 0 } },
+		{ 0, 6, { 0 } },
+		{ 8, 10, { 0x25 } },
+		{ 32, 16, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } }
+	};
+	static const unsigned media[] = { 0, 4, 8, 10, 11, 12, 13, 14, 15, 16, 127 };
+	enum lun_phase phase = peer->next;
+	unsigned actual = probes[phase].bytes, hlen = actual ? 40 : 16;
 	uint8_t packet[40 + 64], reply[80] = { 0 };
 	uint8_t *data = (uint8_t *)peer->page;
-	const uint8_t *vstor = packet + 40, *cdb = vstor + 28;
+	const uint8_t *vstor = packet + hlen;
 	unsigned modern = storage->accepted >= 0x0501, size = modern ? 64 : 48;
-	unsigned index, actual, type, i;
+	unsigned index, type, i;
 	uint64_t id, pfn;
 	struct iovec iov;
 	boolean_t signal;
 
-	/* Decode the single-range GPA packet independently of the sender. */
+	/* Only TEST UNIT READY uses an in-band packet without a GPA list. */
 	CHECK(storage->accepted && storage->next == 0);
-	CHECK(vmbus_rxbr_available(&storage->rx) == 40 + size + 8);
-	CHECK(vmbus_rxbr_read(&storage->rx, packet, 40 + size, 0, &signal) == 0);
-	CHECK(word(packet) == 0x00050009);
-	CHECK(word(packet + 4) == (0x10000 | ((40 + size) / 8)));
+	CHECK(vmbus_rxbr_available(&storage->rx) == hlen + size + 8);
+	CHECK(vmbus_rxbr_read(&storage->rx, packet, hlen + size, 0, &signal) == 0);
+	CHECK(word(packet) == (actual ? 0x00050009 : 0x00020006));
+	CHECK(word(packet + 4) == (0x10000 | ((hlen + size) / 8)));
 	memcpy(&id, packet + 8, sizeof(id));
 	CHECK(id != 0 && id != storage->last_id);
-	CHECK(word(packet + 16) == 0 && word(packet + 20) == 1);
-	CHECK(word(packet + 28) == 0);
-	memcpy(&pfn, packet + 32, sizeof(pfn));
-	CHECK(pfn == peer->pfn);
+	if (actual) {
+		CHECK(word(packet + 16) == 0 && word(packet + 20) == 1);
+		CHECK(word(packet + 24) == actual && word(packet + 28) == 0);
+		memcpy(&pfn, packet + 32, sizeof(pfn));
+		CHECK(pfn == peer->pfn);
+	}
 	CHECK(word(vstor) == 3 && word(vstor + 4) == 1 && word(vstor + 8) == 0);
 	CHECK(word(vstor + 12) == size - 12);
 	CHECK(vstor[16] == 0 && vstor[17] == 0 && vstor[18] < 2 && vstor[19] < 64);
 	index = vstor[18] * 64 + vstor[19];
-	CHECK(vstor[21] == (modern ? 20 : 18) && vstor[22] == 1 && vstor[23] == 0);
-	actual = cdb[0] == 0x12 ? 36 : 8;
-	CHECK(word(packet + 24) == actual && word(vstor + 24) == actual);
-	CHECK(vstor[20] == (cdb[0] == 0x12 ? 6 : 10));
-	for (i = vstor[20]; i < 20; i++)
-		CHECK(cdb[i] == 0);
+	CHECK(vstor[20] == probes[phase].length && vstor[21] == (modern ? 20 : 18));
+	CHECK(vstor[22] == (actual ? 1 : 2) && vstor[23] == 0 && word(vstor + 24) == actual);
+	CHECK(memcmp(vstor + 28, probes[phase].cdb, sizeof(probes[phase].cdb)) == 0);
+	if (modern)
+		CHECK(word(vstor + 52) == (actual ? 0x48 : 8));
+	if (phase != LUN_INQUIRY)
+		CHECK(index + 1 == peer->inquiries);
 
 	put(reply, 0x0002000b);
 	put(reply + 4, (16 + size) / 8);
@@ -70,8 +90,8 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 	reply[28] = size - 12;
 	reply[30] = 1;
 	memset(data, 0, actual);
-	if (cdb[0] == 0x12) {
-		CHECK(memcmp(cdb, inquiry, sizeof(inquiry)) == 0);
+	peer->next = LUN_INQUIRY;
+	if (phase == LUN_INQUIRY) {
 		CHECK(index == peer->inquiries);
 		peer->inquiries++;
 		if (peer->fail_io && index == 1) {
@@ -81,6 +101,15 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		switch (index) {
 		case 0:
 		case 8:
+		case 10:
+		case 11:
+		case 12:
+		case 13:
+		case 14:
+		case 15:
+		case 16:
+		case 17:
+		case 18:
 		case 127:
 			type = 0;
 			break;
@@ -108,10 +137,77 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		memcpy(data + 16, type == 5 ? "Virtual DVD-ROM " :
 		    type == 1 ? "Virtual Tape    " : "Virtual Disk    ", 16);
 		memcpy(data + 32, "1.0 ", 4);
+		if (type == 0 || type == 5)
+			peer->next = LUN_READY;
+	} else if (phase == LUN_READY || phase == LUN_RETRY) {
+		peer->ready++;
+		if (index == 17)
+			lun_sense(reply, 5, 0x25);	/* disappeared after INQUIRY */
+		else if (index == 18)
+			reply[30] = 6;			/* readiness unsupported */
+		else if (phase == LUN_READY && index == 4) {
+			lun_sense(reply, 6, 0x28);	/* changed medium */
+			peer->next = LUN_RETRY;
+		} else if (phase == LUN_READY && (index == 7 || index == 8)) {
+			reply[30] = 4;
+			reply[31] = 2;			/* CHECK CONDITION, no autosense */
+			peer->next = LUN_SENSE;
+		} else
+			peer->next = LUN_CAPACITY;
+	} else if (phase == LUN_SENSE) {
+		peer->senses++;
+		data[0] = 0x70;
+		data[7] = 10;
+		if (index == 7) {
+			data[2] = 2;
+			data[12] = 0x3a;
+			data[13] = 2;			/* no medium, tray open */
+		} else {
+			CHECK(index == 8);
+			data[2] = 6;
+			data[12] = 0x29;		/* device reset */
+			peer->next = LUN_RETRY;
+		}
+	} else if (phase == LUN_CAPACITY16) {
+		uint64_t last;
+
+		CHECK(index == media[peer->capacities - 1]);
+		peer->wide++;
+		switch (index) {
+		case 8:
+			last = 0x100001233ULL;
+			break;
+		case 10:
+			last = 0x100000043ULL;
+			break;
+		case 11:
+			lun_sense(reply, 5, 0x20);	/* unsupported command */
+			actual = 0;
+			goto complete;
+		case 12:
+			last = 0x1fffffffffffffffULL;	/* 512-byte count overflows */
+			break;
+		case 13:
+			last = UINT32_MAX;	/* exactly 2^32 blocks */
+			break;
+		case 14:
+			last = 0x01000000000000ffULL;	/* byte address overflows */
+			break;
+		case 15:
+			reply[30] = 6;	/* SRB_STATUS_INVALID_REQUEST, no sense */
+			actual = 0;
+			goto complete;
+		default:
+			CHECK(index == 16);
+			last = 0x1ffffffffffffffeULL;	/* overlaps sign-extended P3 */
+			break;
+		}
+		for (i = 0; i < 8; i++)
+			data[7 - i] = (uint8_t)(last >> (8 * i));
+		data[10] = index == 8 || index == 13 ? 2 : 16;
 	} else {
-		CHECK(memcmp(cdb, capacity, sizeof(capacity)) == 0);
 		CHECK(peer->capacities < sizeof(media) / sizeof(media[0]));
-		CHECK(index == media[peer->capacities] && index + 1 == peer->inquiries);
+		CHECK(index == media[peer->capacities]);
 		peer->capacities++;
 		/* Big-endian last logical block and bytes per logical block. */
 		switch (index) {
@@ -121,15 +217,14 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		case 4:
 			memcpy(data, "\x00\x00\x03\xff\x00\x00\x08\x00", 8);
 			break;
-		case 7:
-			lun_sense(reply, 2, 0x3a);	/* empty optical drive */
-			actual = 0;
-			break;
-		case 8:
-			memcpy(data, "\xff\xff\xff\xff\x00\x00\x02\x00", 8);
-			break;
 		case 127:
 			memcpy(data, "\x2f\xff\xff\xff\x00\x00\x10\x00", 8);
+			break;
+		default:
+			peer->next = LUN_CAPACITY16;
+			memcpy(data, "\xff\xff\xff\xff\x00\x00\x02\x00", 8);
+			if (index != 8 && index != 13)
+				data[6] = 16;
 			break;
 		}
 	}

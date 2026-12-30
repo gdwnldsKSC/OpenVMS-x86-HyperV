@@ -23,7 +23,8 @@
  * Only a confirmed disk or optical unit has an associated LUN. */
 struct hv_unit {
 	DT_UCB disk;
-	const struct storvsc_lun *lun;
+	struct storvsc_lun *lun;
+	volatile uint32_t generation;
 };
 
 struct hv_slot {
@@ -31,6 +32,7 @@ struct hv_slot {
 	struct hv_unit *unit;
 	volatile uint32_t state;
 	struct storvsc_lun lun;
+	bool present;
 };
 
 struct hv_disks {
@@ -48,7 +50,9 @@ struct hv_disks {
 int hv_disk_unit(struct hv_disks *, UCB *);
 int hv_disk_scan(struct hv_disks *, struct storvsc_softc *);
 void hv_disk_abort(struct hv_disks *);
-int hv_disk_error(struct hv_disks *, struct hv_unit *, const struct storvsc_result *, int);
+int hv_disk_error(struct hv_disks *, struct hv_unit *, struct storvsc_result *, int);
+int hv_disk_packack(struct hv_disks *, struct hv_unit *);
+void hv_disk_release(struct hv_unit *);
 struct hv_disks *hv_disk_owner(UCB *);
 struct hv_disks *hv_qio_target(UCB *);
 bool hv_qio_ready(void);

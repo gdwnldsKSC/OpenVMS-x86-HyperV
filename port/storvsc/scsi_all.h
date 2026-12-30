@@ -21,6 +21,24 @@
 
 #include <stdint.h>
 
+struct scsi_request_sense
+{
+	uint8_t opcode;
+	uint8_t byte2;
+#define	SRS_DESC	0x01
+	uint8_t unused[2];
+	uint8_t length;
+	uint8_t control;
+};
+
+struct scsi_test_unit_ready
+{
+	uint8_t opcode;
+	uint8_t byte2;
+	uint8_t unused[3];
+	uint8_t control;
+};
+
 struct scsi_inquiry
 {
 	uint8_t opcode;
@@ -30,13 +48,35 @@ struct scsi_inquiry
 	uint8_t control;
 };
 
+struct scsi_sync_cache
+{
+	uint8_t opcode;
+	uint8_t byte2;
+	uint8_t begin_lba[4];
+	uint8_t reserved;
+	uint8_t lb_count[2];
+	uint8_t control;
+};
+
 struct scsi_rw_10
 {
 	uint8_t opcode;
 	uint8_t byte2;
+#define	SRW10_FUA	0x08
 	uint8_t addr[4];
 	uint8_t reserved;
 	uint8_t length[2];
+	uint8_t control;
+};
+
+struct scsi_rw_16
+{
+	uint8_t opcode;
+#define	SRW16_FUA	0x08
+	uint8_t byte2;
+	uint8_t addr[8];
+	uint8_t length[4];
+	uint8_t reserved;
 	uint8_t control;
 };
 
@@ -50,19 +90,58 @@ struct scsi_read_capacity
 	uint8_t control;
 };
 
+struct scsi_read_capacity_16
+{
+	uint8_t opcode;
+#define	SRC16_SERVICE_ACTION	0x10
+	uint8_t service_action;
+	uint8_t addr[8];
+	uint8_t alloc_len[4];
+	uint8_t reladr;
+	uint8_t control;
+};
+
 struct scsi_read_capacity_data
 {
 	uint8_t addr[4];
 	uint8_t length[4];
 };
 
+struct scsi_read_capacity_data_long
+{
+	uint8_t addr[8];
+	uint8_t length[4];
+#define	SRC16_PROT_EN		0x01
+	uint8_t prot;
+	uint8_t prot_lbppbe;
+	uint8_t lalba_lbp[2];
+	uint8_t reserved[16];
+};
+
+typedef char check_request_sense[sizeof(struct scsi_request_sense) == 6 ? 1 : -1];
+typedef char check_test_unit_ready[sizeof(struct scsi_test_unit_ready) == 6 ? 1 : -1];
+typedef char check_rw_16[sizeof(struct scsi_rw_16) == 16 ? 1 : -1];
+typedef char check_capacity_16[sizeof(struct scsi_read_capacity_16) == 16 ? 1 : -1];
+typedef char check_capacity_long[sizeof(struct scsi_read_capacity_data_long) == 32 ? 1 : -1];
+
+#define	TEST_UNIT_READY		0x00
+#define	REQUEST_SENSE		0x03
 #define	INQUIRY			0x12
 #define	READ_CAPACITY		0x25
 #define	READ_10			0x28
 #define	WRITE_10		0x2A
+#define	SYNCHRONIZE_CACHE	0x35
+#define	READ_16			0x88
+#define	WRITE_16		0x8A
+#define	SERVICE_ACTION_IN	0x9E
 #define	SHORT_INQUIRY_LENGTH	36
 #define	SCSI_STATUS_OK			0x00
 #define	SCSI_STATUS_CHECK_COND		0x02
+#define	SSD_ERRCODE			0x7F
+#define	SSD_CURRENT_ERROR		0x70
+#define	SSD_DEFERRED_ERROR		0x71
+#define	SSD_DESC_CURRENT_ERROR		0x72
+#define	SSD_DESC_DEFERRED_ERROR		0x73
 
 static __inline void
 scsi_ulto2b(uint32_t val, uint8_t *bytes)
@@ -82,6 +161,13 @@ scsi_ulto4b(uint32_t val, uint8_t *bytes)
 	bytes[3] = val & 0xff;
 }
 
+static __inline void
+scsi_u64to8b(uint64_t val, uint8_t *bytes)
+{
+	scsi_ulto4b((uint32_t)(val >> 32), bytes);
+	scsi_ulto4b((uint32_t)val, bytes + 4);
+}
+
 static __inline uint32_t
 scsi_4btoul(const uint8_t *bytes)
 {
@@ -94,8 +180,19 @@ scsi_4btoul(const uint8_t *bytes)
 	return (rv);
 }
 
+static __inline uint64_t
+scsi_8btou64(const uint8_t *bytes)
+{
+	return (((uint64_t)scsi_4btoul(bytes) << 32) | scsi_4btoul(bytes + 4));
+}
+
+void scsi_test_unit_ready(struct scsi_test_unit_ready *);
+void scsi_request_sense(struct scsi_request_sense *, uint8_t);
 void scsi_inquiry(struct scsi_inquiry *, uint16_t);
 void scsi_read_capacity(struct scsi_read_capacity *);
-void scsi_read_write_10(struct scsi_rw_10 *, int, uint32_t, uint16_t);
+void scsi_read_capacity_16(struct scsi_read_capacity_16 *, uint32_t);
+void scsi_synchronize_cache(struct scsi_sync_cache *, uint32_t, uint16_t);
+void scsi_read_write_10(struct scsi_rw_10 *, int, uint8_t, uint32_t, uint16_t);
+void scsi_read_write_16(struct scsi_rw_16 *, int, uint8_t, uint64_t, uint32_t);
 
 #endif /* VMS_SCSI_ALL_H */

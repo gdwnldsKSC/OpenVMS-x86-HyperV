@@ -9,7 +9,8 @@
 
 /* The storage service sees only the packet and its own guest frame map. */
 enum io_reply {
-	GOOD_IO, SHORT_IO, SHORT_ADDITIONAL, LARGE_DISK, ZERO_SIZE, SENSE,
+	GOOD_IO, SHORT_IO, SHORT_ADDITIONAL, LARGE_DISK, ZERO_SIZE, PROTECTED_DISK, SENSE,
+	CHECK_ONLY, DESC_SENSE, SHORT_DESC, SHORT_HEADER, FULL_OVERRUN, UNKNOWN_SENSE,
 	NO_LUN, BUSY_IO, VSTOR_ERROR, OVERRUN, BAD_SENSE, BAD_SRB, OLD_IO, NO_IO
 };
 
@@ -27,7 +28,7 @@ struct scsi_peer {
 /* Resolve each guest frame from the packet for both data directions. */
 static void
 transfer(struct scsi_peer *disk, const uint8_t *packet, uint8_t *data,
-    unsigned length)
+    unsigned length, bool data_out)
 {
 	unsigned offset = word(packet + 28), index, chunk, i;
 	uint8_t *guest;
@@ -42,7 +43,7 @@ transfer(struct scsi_peer *disk, const uint8_t *packet, uint8_t *data,
 		if (chunk > length)
 			chunk = length;
 		guest = disk->frames + index * FRAME + offset;
-		if (disk->cdb[0] == 0x2a)
+		if (data_out)
 			memcpy(data, guest, chunk);
 		else
 			memcpy(guest, data, chunk);
@@ -64,7 +65,8 @@ scsi_step(void *arg)
 	static uint8_t data[MAX_IO];
 	struct scsi_peer *disk = arg;
 	struct storage_peer *host = disk->host;
-	bool data_out = disk->cdb[0] == 0x2a;
+	bool data_out = disk->cdb[0] == 0x2a || disk->cdb[0] == 0x8a;
+	bool no_data = disk->cdb[0] == 0x00 || disk->cdb[0] == 0x35;
 	unsigned modern = host->accepted >= 0x0501, size = modern ? 64 : 48;
 	uint8_t packet[32 + 8 * FRAMES + 64], reply[80] = { 0 };
 	unsigned i, hlen, count, cdb_len, actual = disk->length;
@@ -73,18 +75,20 @@ scsi_step(void *arg)
 	struct iovec iov;
 	boolean_t signal;
 
-	/* One GPA range followed by EXECUTESRB. No data in the ring. */
-	count = (OFFSET + actual + FRAME - 1) / FRAME;
+	/* TEST UNIT READY and SYNCHRONIZE CACHE travel in-band without a GPA list. */
+	count = no_data ? 0 : (OFFSET + actual + FRAME - 1) / FRAME;
 	CHECK(count <= FRAMES && actual <= MAX_IO);
-	hlen = 32 + 8 * count;
+	hlen = no_data ? 16 : 32 + 8 * count;
 	CHECK(vmbus_rxbr_available(&host->rx) == hlen + size + 8);
 	CHECK(vmbus_rxbr_read(&host->rx, packet, hlen + size, 0, &signal) == 0);
-	CHECK(word(packet) == (9 | ((hlen / 8) << 16)));
+	CHECK(word(packet) == ((no_data ? 6 : 9) | ((hlen / 8) << 16)));
 	CHECK(word(packet + 4) == (0x10000 | ((hlen + size) / 8)));
 	memcpy(&id, packet + 8, sizeof(id));
 	CHECK(id != 0 && id != host->last_id);
-	CHECK(word(packet + 16) == 0 && word(packet + 20) == 1);
-	CHECK(word(packet + 24) == actual && word(packet + 28) == OFFSET);
+	if (!no_data) {
+		CHECK(word(packet + 16) == 0 && word(packet + 20) == 1);
+		CHECK(word(packet + 24) == actual && word(packet + 28) == OFFSET);
+	}
 	for (i = 0; i < count; i++) {
 		memcpy(&pfn, packet + 32 + 8 * i, sizeof(pfn));
 		CHECK(pfn == disk->pages[i]);
@@ -92,17 +96,18 @@ scsi_step(void *arg)
 
 	vstor = packet + hlen;
 	cdb = vstor + 28;
-	cdb_len = disk->cdb[0] == 0x12 ? 6 : 10;
+	cdb_len = (disk->cdb[0] >> 5) == 0 ? 6 : (disk->cdb[0] >> 5) == 4 ? 16 : 10;
 	CHECK(word(vstor) == 3 && word(vstor + 4) == 1 && word(vstor + 8) == 0);
 	CHECK(word(vstor + 12) == size - 12);
 	CHECK(word(vstor + 16) == (0x0005022a | (disk->lun << 24)));
 	CHECK(vstor[20] == cdb_len && vstor[21] == (modern ? 20 : 18));
-	CHECK(vstor[22] == (data_out ? 0 : 1) && vstor[23] == 0 && word(vstor + 24) == actual);
+	CHECK(vstor[22] == (no_data ? 2 : data_out ? 0 : 1));
+	CHECK(vstor[23] == 0 && word(vstor + 24) == actual);
 	CHECK(memcmp(cdb, disk->cdb, cdb_len) == 0);
 	for (i = cdb_len; i < 20; i++)
 		CHECK(cdb[i] == 0);
 	if (modern) {
-		CHECK(word(vstor + 48) == 0 && word(vstor + 52) == (data_out ? 0x88 : 0x48));
+		CHECK(word(vstor + 48) == 0 && word(vstor + 52) == (no_data ? 8 : data_out ? 0x88 : 0x48));
 		CHECK(word(vstor + 56) == 60 && word(vstor + 60) == 0);
 	}
 
@@ -117,6 +122,24 @@ scsi_step(void *arg)
 	reply[30] = 1;
 	memset(data, 0, actual);
 	switch (cdb[0]) {
+	case 0x00:
+		CHECK(!actual);
+		break;
+	case 0x03:
+		CHECK(actual == 18 && cdb[4] == actual);
+		if (disk->reply == DESC_SENSE || disk->reply == SHORT_DESC ||
+		    disk->reply == SHORT_HEADER) {
+			data[0] = 0x72;	/* descriptor format, no medium */
+			data[1] = 2;
+			data[2] = 0x3a;
+			actual = disk->reply == SHORT_HEADER ? 7 : 8;
+		} else {
+			data[0] = disk->reply == UNKNOWN_SENSE ? 0x74 : 0x70;
+			data[2] = 6;	/* fixed format, medium changed */
+			data[7] = 10;
+			data[12] = 0x28;
+		}
+		break;
 	case 0x12:
 		CHECK(actual == cdb[4] && actual >= 36);
 		data[0] = disk->lun ? 5 : 0;
@@ -137,24 +160,53 @@ scsi_step(void *arg)
 		if (disk->reply == ZERO_SIZE)
 			memset(data + 4, 0, 4);
 		break;
+	case 0x9e:
+		CHECK(actual == 32 && cdb[1] == 0x10);
+		memcpy(data, "\x00\x01\x02\x03\x04\x05\x06\x07\x00\x00\x02\x00", 12);
+		if (disk->reply == LARGE_DISK)
+			memset(data, 0xff, 8);
+		if (disk->reply == ZERO_SIZE)
+			memset(data + 8, 0, 4);
+		if (disk->reply == PROTECTED_DISK)
+			data[12] = 1;
+		break;
+	case 0x88:
 	case 0x28:
 		for (i = 0; i < actual; i++)
 			data[i] = (uint8_t)(i + (i / FRAME));
 		if (disk->lun)
 			memcpy(data, "\001CD001\001", 7);
 		break;
+	case 0x8a:
 	case 0x2a:
-		CHECK(!disk->lun && actual == ((cdb[7] << 8) | cdb[8]) * 512);
-		transfer(disk, packet, data, actual);
+		CHECK(!disk->lun);
+		transfer(disk, packet, data, actual, true);
 		for (i = 0; i < actual; i++)
 			CHECK(data[i] == write_byte(i));
+		break;
+	case 0x35:
+		CHECK(!disk->lun && !actual);
 		break;
 	default:
 		CHECK(0);
 	}
+	if (cdb[0] == 0x2a)
+		CHECK(actual == ((cdb[7] << 8) | cdb[8]) * 512);
+	if (cdb[0] == 0x88 || cdb[0] == 0x8a)
+		CHECK(!cdb[10] && !cdb[11] && actual == ((cdb[12] << 8) | cdb[13]) * 512);
 
 	switch (disk->reply) {
+	case CHECK_ONLY:
+		reply[30] = 4;		/* no autosense */
+		reply[31] = 2;
+		actual = 0;
+		break;
+	case SHORT_DESC:
+	case FULL_OVERRUN:
+		reply[30] = 0x12;	/* SRB_STATUS_DATA_OVERRUN */
+		break;
 	case SHORT_IO:
+		CHECK(actual);
 		actual--;
 		break;
 	case SENSE:
@@ -166,6 +218,10 @@ scsi_step(void *arg)
 		reply[46] = data_out ? 7 : 2;
 		reply[51] = 10;
 		reply[56] = data_out ? 0x27 : 0x3a;
+		if (cdb[0] == 0x35 || (cdb[1] & 8)) {
+			reply[46] = 5;	/* ILLEGAL REQUEST */
+			reply[56] = cdb[0] == 0x35 ? 0x20 : 0x24;
+		}
 		actual = 0;
 		break;
 	case BUSY_IO:
@@ -185,13 +241,90 @@ scsi_step(void *arg)
 	default:
 		break;
 	}
-	if (!data_out)
-		transfer(disk, packet, data, actual);
+	if (!data_out && !no_data)
+		transfer(disk, packet, data, actual, false);
 	put(reply + 40, actual + (disk->reply == OVERRUN));
 	iov.iov_base = (char *)reply;
 	iov.iov_len = 16 + size;
 	CHECK(vmbus_txbr_write(&host->tx, &iov, 1, &signal) == 0 && signal);
 	return 0;
+}
+
+static void
+exercise_ready(struct storvsc_softc *sc, struct scsi_peer *disk,
+    const struct storvsc_lun *dev, struct storvsc_io *io)
+{
+	static const uint8_t ready[6] = { 0 };
+	static const uint8_t sense[6] = { 3, 0, 0, 0, 18, 0 };
+	struct storvsc_result result;
+	uint64_t id = sc->hs_xactid;
+
+	CHECK(hv_storvsc_test_unit_ready(sc, dev, NULL) == EINVAL);
+	CHECK(hv_storvsc_test_unit_ready(sc, NULL, &result) == EINVAL);
+	CHECK(hv_storvsc_request_sense(sc, dev, NULL) == EINVAL);
+	CHECK(hv_storvsc_request_sense(sc, NULL, io) == EINVAL);
+	io->length = 17;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EINVAL);
+	io->length = 18;
+	io->page_count = 1;	/* the mapping starts three bytes before a frame boundary */
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EINVAL);
+	io->page_count = FRAMES;
+	CHECK(sc->hs_xactid == id && vmbus_rxbr_empty(&disk->host->rx));
+
+	disk->cdb = ready;
+	disk->length = 0;
+	disk->reply = NO_LUN;
+	CHECK(hv_storvsc_test_unit_ready(sc, dev, &result) == ENXIO);
+	disk->reply = BUSY_IO;
+	CHECK(hv_storvsc_test_unit_ready(sc, dev, &result) == EBUSY);
+	disk->reply = SENSE;
+	CHECK(hv_storvsc_test_unit_ready(sc, dev, &result) == EIO);
+	CHECK(result.scsi_status == 2 && result.sense_len == sc->sense_buffer_size);
+	CHECK(result.sense[2] == 2 && result.sense[12] == 0x3a);
+	disk->reply = CHECK_ONLY;
+	CHECK(hv_storvsc_test_unit_ready(sc, dev, &result) == EIO);
+	CHECK(result.scsi_status == 2 && !result.sense_len && !result.sense[12]);
+	CHECK(sc->hs_xactid == id + 4 && !result.residual && !result.transferred);
+
+	/* Explicit sense arrives as data, independent of the SRB autosense area. */
+	disk->cdb = sense;
+	disk->length = 18;
+	disk->reply = GOOD_IO;
+	memset(io->data - 1, 0xa5, 20);
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == 0);
+	CHECK(!io->result.sense_len && io->result.transferred == 18 && !io->result.residual);
+	CHECK(io->data[0] == 0x70 && io->data[2] == 6 && io->data[12] == 0x28);
+	CHECK(io->data[-1] == 0xa5 && io->data[18] == 0xa5);
+	io->length = MAX_IO;
+	disk->reply = DESC_SENSE;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == 0);
+	CHECK(io->result.transferred == 8 && io->result.residual == 10);
+	CHECK(io->data[0] == 0x72 && io->data[1] == 2 && io->data[2] == 0x3a);
+	disk->reply = SHORT_DESC;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == 0);
+	CHECK(io->result.srb_status == 0x12 && io->result.transferred == 8 && io->result.residual == 10);
+	disk->reply = FULL_OVERRUN;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EIO);
+	disk->reply = SHORT_HEADER;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EIO);
+	CHECK(io->result.transferred == 7 && io->result.residual == 11);
+	disk->reply = SHORT_IO;	/* fixed header declares one more byte than received */
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EIO);
+	CHECK(io->result.transferred == 17 && io->result.residual == 1);
+	disk->reply = UNKNOWN_SENSE;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EIO);
+	disk->reply = CHECK_ONLY;
+	CHECK(hv_storvsc_request_sense(sc, dev, io) == EIO);
+	CHECK(io->result.scsi_status == 2 && !io->result.sense_len && io->result.residual == 18);
+	CHECK(sc->hs_xactid == id + 12);	/* no recursive REQUEST SENSE */
+
+	disk->cdb = ready;
+	disk->length = 0;
+	disk->reply = GOOD_IO;
+	CHECK(hv_storvsc_test_unit_ready(sc, dev, &result) == 0);
+	CHECK(result.srb_status == 1 && !result.scsi_status && !result.sense_len);
+	CHECK(!result.transferred && !result.residual && !dev->blocks && !dev->block_size);
+	CHECK(sc->hs_xactid == id + 13 && vmbus_rxbr_empty(&disk->host->rx));
 }
 
 static void
@@ -245,6 +378,157 @@ exercise_writes(struct storvsc_softc *sc, struct scsi_peer *disk,
 	CHECK(sc->hs_xactid == id + 4 && vmbus_rxbr_empty(&disk->host->rx));
 	for (i = 0; i < MAX_IO; i++)
 		CHECK(io->data[i] == write_byte(i));
+	CHECK(io->data[-1] == 0xa5 && io->data[MAX_IO] == 0xa5);
+}
+
+static void
+exercise_cache(struct storvsc_softc *sc, struct scsi_peer *disk,
+    const struct storvsc_lun *dev, struct storvsc_io *io)
+{
+	static const uint8_t write_fua[10] = { 0x2a, 8, 0x81, 0x23, 0x45, 0x67, 0, 1, 0, 0 };
+	static const uint8_t read_fua[10] = { 0x28, 8, 0x81, 0x23, 0x45, 0x67, 0, 1, 0, 0 };
+	static const uint8_t flush[10] = { 0x35 };
+	struct storvsc_result result;
+	uint64_t id = sc->hs_xactid;
+	unsigned i;
+
+	CHECK(hv_storvsc_sync_cache_10(sc, dev, NULL) == EINVAL);
+	CHECK(hv_storvsc_sync_cache_10(sc, NULL, &result) == EINVAL);
+	CHECK(sc->hs_xactid == id && vmbus_rxbr_empty(&disk->host->rx));
+
+	/* Reuse the 33-frame payload. A rejected FUA must not be silently
+	 * reissued as an ordinary write or converted to a later flush. */
+	disk->cdb = write_fua;
+	disk->length = MAX_IO;
+	disk->reply = SENSE;
+	CHECK(hv_storvsc_write_10_fua(sc, dev, io, 0x81234567, 256, true) == EIO);
+	CHECK(io->result.sense[2] == 5 && io->result.sense[12] == 0x24);
+	CHECK(sc->hs_xactid == id + 1 && io->result.residual == MAX_IO);
+	disk->reply = GOOD_IO;
+	CHECK(hv_storvsc_write_10_fua(sc, dev, io, 0x81234567, 256, true) == 0);
+	CHECK(sc->hs_xactid == id + 2 && io->result.transferred == MAX_IO);
+
+	/* IMMED, LBA and block count must all be zero. A failed command
+	 * reports its own status even though it transferred no data. */
+	disk->cdb = flush;
+	disk->length = 0;
+	disk->reply = VSTOR_ERROR;
+	CHECK(hv_storvsc_sync_cache_10(sc, dev, &result) == EIO);
+	CHECK(result.vstor_status == 0xc0000001 && sc->hs_xactid == id + 3);
+	disk->reply = BUSY_IO;
+	CHECK(hv_storvsc_sync_cache_10(sc, dev, &result) == EBUSY);
+	CHECK(result.srb_status == 5 && sc->hs_xactid == id + 4);
+	disk->reply = SENSE;
+	CHECK(hv_storvsc_sync_cache_10(sc, dev, &result) == EIO);
+	CHECK(result.scsi_status == 2 && result.sense_len == sc->sense_buffer_size);
+	CHECK(result.sense[2] == 5 && result.sense[12] == 0x20 && sc->hs_xactid == id + 5);
+	disk->reply = GOOD_IO;
+	CHECK(hv_storvsc_sync_cache_10(sc, dev, &result) == 0);
+	CHECK(result.srb_status == 1 && !result.transferred && !result.residual);
+	CHECK(!result.scsi_status && !result.sense_len && !result.sense[12]);
+	CHECK(sc->hs_xactid == id + 6 && vmbus_rxbr_empty(&disk->host->rx));
+	for (i = 0; i < MAX_IO; i++)
+		CHECK(io->data[i] == write_byte(i));
+
+	disk->cdb = read_fua;
+	disk->length = MAX_IO;
+	CHECK(hv_storvsc_read_10_fua(sc, dev, io, 0x81234567, 256, true) == 0);
+	CHECK(sc->hs_xactid == id + 7 && io->result.transferred == MAX_IO);
+	for (i = 0; i < MAX_IO; i++)
+		CHECK(io->data[i] == (uint8_t)(i + i / FRAME));
+	CHECK(io->data[-1] == 0xa5 && io->data[MAX_IO] == 0xa5);
+}
+
+static void
+exercise_large_disk(struct storvsc_softc *sc, struct scsi_peer *disk,
+    struct storvsc_lun *dev, struct storvsc_io *io)
+{
+	static const uint8_t capacity[16] = {
+	    0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0 };
+	static const uint8_t crossing[16] = {
+	    0x88, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 2, 0, 0 };
+	static const uint8_t read_fua[16] = {
+	    0x88, 8, 0, 1, 2, 3, 4, 5, 5, 8, 0, 0, 1, 0, 0, 0 };
+	static const uint8_t write_fua[16] = {
+	    0x8a, 8, 0, 1, 2, 3, 4, 5, 5, 8, 0, 0, 1, 0, 0, 0 };
+	static const uint8_t last[16] = {
+	    0x8a, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 1, 0, 0 };
+	const uint64_t end = 0x0001020304050607ULL;
+	uint64_t id = sc->hs_xactid;
+	unsigned i;
+
+	/* The old capacity sentinel is not a usable geometry. Reject
+	 * undersized mappings locally and discard stale results on errors. */
+	CHECK(!dev->blocks && !dev->block_size);
+	disk->cdb = capacity;
+	disk->length = 32;
+	io->length = 31;
+	CHECK(hv_storvsc_read_capacity_16(sc, dev, io) == EINVAL);
+	CHECK(sc->hs_xactid == id);
+	io->length = MAX_IO;
+	disk->reply = GOOD_IO;
+	CHECK(!hv_storvsc_read_capacity_16(sc, dev, io));
+	CHECK(dev->blocks == end + 1 && dev->block_size == 512);
+	CHECK(io->result.transferred == 32 && !io->result.residual);
+	disk->reply = SHORT_IO;
+	CHECK(hv_storvsc_read_capacity_16(sc, dev, io) == EIO);
+	CHECK(!dev->blocks && !dev->block_size && io->result.residual == 1);
+	disk->reply = ZERO_SIZE;
+	CHECK(hv_storvsc_read_capacity_16(sc, dev, io) == EIO);
+	CHECK(!dev->blocks && !dev->block_size);
+	disk->reply = LARGE_DISK;
+	CHECK(hv_storvsc_read_capacity_16(sc, dev, io) == EOPNOTSUPP);
+	CHECK(!dev->blocks && !dev->block_size);
+	disk->reply = PROTECTED_DISK;
+	CHECK(hv_storvsc_read_capacity_16(sc, dev, io) == EOPNOTSUPP);
+	CHECK(!dev->blocks && !dev->block_size);
+	disk->reply = GOOD_IO;
+	CHECK(!hv_storvsc_read_capacity_16(sc, dev, io));
+	CHECK(dev->blocks == end + 1 && dev->block_size == 512);
+
+	id = sc->hs_xactid;
+	CHECK(hv_storvsc_read_10(sc, dev, io, UINT32_MAX, 2) == EINVAL);
+	CHECK(hv_storvsc_write_10(sc, dev, io, UINT32_MAX, 2) == EINVAL);
+	CHECK(hv_storvsc_read_16(sc, dev, io, end, 0, false) == EINVAL);
+	CHECK(hv_storvsc_write_16(sc, dev, io, end, 2, true) == EINVAL);
+	CHECK(hv_storvsc_read_16(sc, dev, io, UINT64_MAX, 2, true) == EINVAL);
+	CHECK(hv_storvsc_write_16(sc, dev, io, 0, UINT32_MAX, false) == EINVAL);
+	CHECK(hv_storvsc_read_16(sc, dev, io, 0, 257, false) == EINVAL);
+	io->page_count = FRAMES - 1;
+	CHECK(hv_storvsc_write_16(sc, dev, io, end - 255, 256, true) == EINVAL);
+	io->page_count = FRAMES;
+	CHECK(sc->hs_xactid == id && vmbus_rxbr_empty(&disk->host->rx));
+
+	/* Cross 2^32, then address the last 256 blocks of a much larger disk. */
+	memset(disk->frames, 0xa5, FRAMES * FRAME);
+	disk->cdb = crossing;
+	disk->length = 1024;
+	CHECK(!hv_storvsc_read_16(sc, dev, io, UINT32_MAX, 2, false));
+	CHECK(io->result.transferred == 1024 && io->data[1024] == 0xa5);
+	disk->cdb = read_fua;
+	disk->length = MAX_IO;
+	CHECK(!hv_storvsc_read_16(sc, dev, io, end - 255, 256, true));
+	CHECK(io->result.transferred == MAX_IO && !io->result.residual);
+	for (i = 0; i < MAX_IO; i++) {
+		CHECK(io->data[i] == (uint8_t)(i + i / FRAME));
+		io->data[i] = write_byte(i);
+	}
+	disk->cdb = write_fua;
+	disk->reply = SENSE;
+	CHECK(hv_storvsc_write_16(sc, dev, io, end - 255, 256, true) == EIO);
+	CHECK(io->result.sense[2] == 5 && io->result.sense[12] == 0x24);
+	CHECK(sc->hs_xactid == id + 3 && io->result.residual == MAX_IO);
+	disk->reply = GOOD_IO;
+	CHECK(!hv_storvsc_write_16(sc, dev, io, end - 255, 256, true));
+	CHECK(io->result.transferred == MAX_IO && !io->result.residual);
+	disk->cdb = last;
+	disk->length = 512;
+	disk->reply = SHORT_IO;
+	CHECK(hv_storvsc_write_16(sc, dev, io, end, 1, false) == EIO);
+	CHECK(io->result.transferred == 511 && io->result.residual == 1);
+	disk->reply = GOOD_IO;
+	CHECK(!hv_storvsc_write_16(sc, dev, io, end, 1, false));
+	CHECK(sc->hs_xactid == id + 6 && vmbus_rxbr_empty(&disk->host->rx));
 	CHECK(io->data[-1] == 0xa5 && io->data[MAX_IO] == 0xa5);
 }
 
@@ -309,6 +593,7 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 		CHECK(strcmp(dev.product, disk.lun ? "Virtual DVD-ROM" : "Virtual Disk") == 0);
 		CHECK(io.result.transferred == 36 && io.result.residual == 60);
 		CHECK(hv_storvsc_read_10(sc, &dev, &io, 0, 1) == EINVAL);
+		exercise_ready(sc, &disk, &dev, &io);
 
 		disk.cdb = capacity;
 		disk.length = 8;
@@ -320,6 +605,11 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 		disk.reply = LARGE_DISK;
 		CHECK(hv_storvsc_read_capacity(sc, &dev, &io) == EOPNOTSUPP);
 		CHECK(hv_storvsc_read_10(sc, &dev, &io, 0, 1) == EINVAL);
+		if (!disk.lun) {
+			exercise_large_disk(sc, &disk, &dev, &io);
+			disk.cdb = capacity;
+			disk.length = 8;
+		}
 		disk.reply = GOOD_IO;
 		CHECK(hv_storvsc_read_capacity(sc, &dev, &io) == 0);
 		CHECK(dev.blocks == (disk.lun ? 1024 : 0x89abcdf0));
@@ -336,12 +626,16 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 				CHECK(io.data[i] == (uint8_t)(i + (i / FRAME)));
 			CHECK(io.data[-1] == 0xa5 && io.data[MAX_IO] == 0xa5);
 			exercise_writes(sc, &disk, &dev, &io);
+			exercise_cache(sc, &disk, &dev, &io);
 		}
 	}
 
 	/* Refuse invalid CDBs, geometry, buffer limits and mappings locally. */
 	id = sc->hs_xactid;
+	CHECK(hv_storvsc_sync_cache_10(sc, &dev, &io.result) == EOPNOTSUPP);
+	CHECK(hv_storvsc_write_10_fua(sc, &dev, &io, 16, 1, true) == EOPNOTSUPP);
 	CHECK(hv_storvsc_write_10(sc, &dev, &io, 16, 1) == EOPNOTSUPP);
+	CHECK(hv_storvsc_write_16(sc, &dev, &io, 16, 1, true) == EOPNOTSUPP);
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 0, 0) == EINVAL);
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 0, 65536) == EINVAL);
 	CHECK(hv_storvsc_read_10(sc, &dev, &io, 1023, 2) == EINVAL);
@@ -419,8 +713,35 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 }
 
 static void
-exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
-    enum response response, int expected, unsigned calls)
+bad_flush(struct storvsc_softc *sc, struct storage_peer *host)
+{
+	static const uint8_t flush[10] = { 0x35 };
+	struct storvsc_lun dev = { 42, 2, 5, 0 };
+	struct scsi_peer disk = { 0 };
+	struct storvsc_result result;
+	uint64_t id = sc->hs_xactid;
+
+	/* A no-data completion claiming even one transferred byte cannot
+	 * confirm a flush. Reject the channel and refuse a second request. */
+	dev.blocks = 4096;
+	dev.block_size = 512;
+	disk.cdb = flush;
+	disk.host = host;
+	disk.reply = OVERRUN;
+	sc->hs_wait = scsi_step;
+	sc->hs_wait_arg = &disk;
+	CHECK(hv_storvsc_sync_cache_10(sc, &dev, &result) == EIO);
+	CHECK(!result.transferred && !sc->hs_chan->ch_opened);
+	CHECK(sc->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION);
+	CHECK(hv_storvsc_sync_cache_10(sc, &dev, &result) == EINVAL);
+	CHECK(sc->hs_xactid == id + 1);
+	sc->hs_wait = host_step;
+	sc->hs_wait_arg = host;
+}
+
+static void
+exercise_connection(struct storvsc_softc *sc, unsigned version, unsigned queries,
+    enum response response, int expected, unsigned calls, bool malformed_flush)
 {
 	struct vmbus_softc bus = { 0 };
 	struct vmbus_channel ch = { 0 };
@@ -483,6 +804,8 @@ exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
 		CHECK((uint32_t)props->unique_id == 0x76543210);
 		if (response == TEST_SCSI)
 			exercise_scsi(sc, &host, &control);
+		else if (malformed_flush)
+			bad_flush(sc, &host);
 		else
 			CHECK(vmbus_chan_close_direct(&ch) == 0);
 	} else {
@@ -508,6 +831,13 @@ exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
 	sc->hs_wait_arg = NULL;
 }
 
+static void
+exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
+    enum response response, int expected, unsigned calls)
+{
+	exercise_connection(sc, version, queries, response, expected, calls, false);
+}
+
 int
 main(void)
 {
@@ -522,8 +852,13 @@ main(void)
 	exercise(&sc, 0x0200, 5, TEST_SCSI, 0, 8);
 	puts("PASS  VSTOR 6.2, 6.0, 5.1, 4.2 and 2.0 with channel properties");
 	puts("PASS  INQUIRY, READ CAPACITY(10) and READ(10) on disk and DVD");
+	puts("PASS  TEST UNIT READY, autosense, explicit REQUEST SENSE and short replies on disk and DVD");
 	puts("PASS  33-frame reads, transfer limits, sense and failed completions");
 	puts("PASS  WRITE(10) data-out, 33-frame payload, limits, write protection and short completion");
+	puts("PASS  READ CAPACITY(16), READ(16) and WRITE(16), high LBAs, FUA and overflow checks");
+	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, true);
+	exercise_connection(&sc, 0x0200, 5, ACCEPT, 0, 8, true);
+	puts("PASS  SYNCHRONIZE CACHE(10), FUA reads and writes, cache errors and no silent retries");
 
 	exercise(&sc, 0, 5, ACCEPT, EINVAL, 6);
 	exercise(&sc, 0x0602, 0, REJECT_BEGIN, EIO, 1);

@@ -43,7 +43,7 @@ struct storvsc_softc {
 int hv_storvsc_connect_vsp(struct storvsc_softc *, const struct vmbus_chan_br *);
 
 /* The caller supplies the SCSI address. INQUIRY fills the identification
- * fields and READ CAPACITY(10) fills the geometry. Zero before first use. */
+ * fields and READ CAPACITY fills the geometry. Zero before first use. */
 struct storvsc_lun {
 	uint8_t port, path_id, target_id, lun;
 	uint8_t type, removable;
@@ -72,14 +72,37 @@ struct storvsc_io {
 
 /* One synchronous command at a time. EISCONN requires a close retry
  * before releasing the mapping. Never replay an unconfirmed write. */
+int hv_storvsc_test_unit_ready(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_result *);
+/* Explicit sense goes to io->data. Use io->result.transferred as its
+ * length. io->result.sense remains autosense for this command only. */
+#define STORVSC_REQUEST_SENSE_BYTES 18U
+int hv_storvsc_request_sense(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *);
 int hv_storvsc_inquiry(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
 int hv_storvsc_read_capacity(struct storvsc_softc *, struct storvsc_lun *,
+    struct storvsc_io *);
+/* A last LBA of UINT32_MAX from READ CAPACITY(10) returns EOPNOTSUPP.
+ * Supply a mapping of at least 32 bytes to retry with READ CAPACITY(16). */
+int hv_storvsc_read_capacity_16(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
 int hv_storvsc_read_10(struct storvsc_softc *, const struct storvsc_lun *,
     struct storvsc_io *, uint32_t lba, uint32_t blocks);
 /* Direct-access disks only. Supply complete SCSI blocks in the mapping. */
 int hv_storvsc_write_10(struct storvsc_softc *, const struct storvsc_lun *,
     struct storvsc_io *, uint32_t lba, uint32_t blocks);
+/* FUA applies to this command only. Never downgrade a rejected request. */
+int hv_storvsc_read_10_fua(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint32_t lba, uint32_t blocks, bool fua);
+int hv_storvsc_write_10_fua(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint32_t lba, uint32_t blocks, bool fua);
+int hv_storvsc_read_16(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint64_t lba, uint32_t blocks, bool fua);
+int hv_storvsc_write_16(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint64_t lba, uint32_t blocks, bool fua);
+/* Flush the entire direct-access LUN and wait for completion. */
+int hv_storvsc_sync_cache_10(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_result *);
 
 #endif /* VMS_STORVSC_H */

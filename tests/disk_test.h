@@ -6,11 +6,19 @@
 
 /* Expected commands on the in-memory storage peer, in wire order. */
 enum disk_reply {
-	DISK_OK, DISK_ERROR, DISK_STALE, DISK_EMPTY, DISK_PROTECTED, DISK_SHORT
+	DISK_OK, DISK_ERROR, DISK_STALE, DISK_EMPTY, DISK_PROTECTED, DISK_SHORT,
+	DISK_UNSUPPORTED, DISK_TIMEOUT, DISK_CHANGE, DISK_RESIZED, DISK_NO_SENSE,
+	DISK_NOT_READY
 };
 
-void disk_expect(unsigned, unsigned, bool, uint32_t, uint32_t, enum disk_reply);
+void disk_expect(unsigned, unsigned, bool, uint64_t, uint32_t, enum disk_reply);
+void disk_expect_fua(unsigned, unsigned, bool, uint64_t, uint32_t, enum disk_reply);
+void disk_expect_flush(unsigned, unsigned, enum disk_reply);
+void disk_expect_tur(unsigned, unsigned, enum disk_reply);
+void disk_expect_sense(unsigned, unsigned, enum disk_reply);
+void disk_expect_capacity(unsigned, unsigned, uint64_t blocks, unsigned sector, enum disk_reply);
+const uint8_t *disk_cache(unsigned target, unsigned lun, uint32_t bytes);
 void disk_done(unsigned);
-uint8_t *disk_image(uint32_t first, uint32_t bytes);
+uint8_t *disk_image(uint64_t first, uint32_t bytes);
 
 #endif /* DISK_TEST_H */

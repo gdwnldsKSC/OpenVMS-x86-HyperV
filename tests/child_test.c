@@ -30,6 +30,13 @@ static struct {
 	uint64_t rings[128 * FRAME / 8];
 } host;
 
+static bool
+scan_complete(void)
+{
+	return (host.lun.inquiries == 128 && host.lun.ready == 16 && host.lun.senses == 2 &&
+	    host.lun.capacities == 11 && host.lun.wide == 8 && host.lun.next == LUN_INQUIRY);
+}
+
 int
 hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 {
@@ -48,7 +55,7 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 		return (0);
 	}
 	if (bytes == sizeof(host.disk.data)) {
-		CHECK(!host.probing && host.lun.inquiries == 128 && host.lun.capacities == 5);
+		CHECK(!host.probing && scan_complete());
 		CHECK(host.t->owner->primary->ch_opened && !host.frees);
 		disk_map(&host.disk, dma);
 		return (0);
@@ -82,7 +89,7 @@ hyperv_dma_free(struct hyperv_dma *dma)
 		if (host.lun.fail_io)
 			CHECK(!host.t->owner->primary && host.frees == 1);
 		else
-			CHECK(host.lun.inquiries == 128 && host.lun.capacities == 5);
+			CHECK(scan_complete());
 		host.probing = false;
 		memset(dma, 0, sizeof(*dma));
 		return;
@@ -284,7 +291,7 @@ child_test_stage(unsigned attempt)
 		CHECK(strcmp(host.control.trace, "QGSSSSOCD") == 0);
 		host.control.fault = OK;
 	} else {
-		CHECK(!host.probing && host.lun.inquiries == 128 && host.lun.capacities == 5);
+		CHECK(!host.probing && scan_complete());
 		CHECK(host.disk.mapped);
 		CHECK(bus->primary->ch_opened && bus->event_id == RELID);
 		CHECK(strcmp(host.control.trace, "QGSSSSO") == 0);
@@ -294,50 +301,129 @@ child_test_stage(unsigned attempt)
 /* Set up a bounded piece of writable media. A zero length restores the
  * generated read pattern. None of these requests reaches a real disk. */
 uint8_t *
-disk_image(uint32_t first, uint32_t bytes)
+disk_image(uint64_t first, uint32_t bytes)
 {
 	CHECK(host.disk.mapped && !host.disk.count && bytes <= sizeof(host.disk.image));
+	host.disk.cached = false;
 	host.disk.first = first;
 	host.disk.bytes = bytes;
 	return (host.disk.image);
 }
 
-void
-disk_expect(unsigned target, unsigned lun, bool writing, uint32_t first,
-    uint32_t blocks, enum disk_reply reply)
+/* Return the stable view. Ordinary writes initially change only the
+ * volatile image. A successful sync commits this LUN's entire window. */
+const uint8_t *
+disk_cache(unsigned target, unsigned lun, uint32_t bytes)
 {
-	uint32_t capacity, sector, limit;
+	memset(disk_image(0, bytes), 0, bytes);
+	memset(host.disk.stable, 0, bytes);
+	host.disk.cache_target = target;
+	host.disk.cache_lun = lun;
+	host.disk.cached = true;
+	return (host.disk.stable);
+}
+
+static struct disk_request *
+next_command(unsigned target, unsigned lun, enum disk_command command, enum disk_reply reply)
+{
+	struct disk_request *req;
 
 	CHECK(host.disk.mapped && !host.disk.calls && host.control.fault == OK);
+	CHECK(host.disk.count < sizeof(host.disk.request) / sizeof(host.disk.request[0]));
+	req = &host.disk.request[host.disk.count++];
+	memset(req, 0, sizeof(*req));
+	req->target = target;
+	req->lun = lun;
+	req->command = command;
+	req->reply = reply;
+	return (req);
+}
+
+void
+disk_expect_flush(unsigned target, unsigned lun, enum disk_reply reply)
+{
+	next_command(target, lun, PEER_FLUSH, reply);
+}
+
+void
+disk_expect_tur(unsigned target, unsigned lun, enum disk_reply reply)
+{
+	next_command(target, lun, PEER_TUR, reply);
+}
+
+void
+disk_expect_sense(unsigned target, unsigned lun, enum disk_reply reply)
+{
+	next_command(target, lun, PEER_SENSE, reply);
+}
+
+void
+disk_expect_capacity(unsigned target, unsigned lun, uint64_t blocks, unsigned sector,
+    enum disk_reply reply)
+{
+	struct disk_request *req;
+
+	CHECK(blocks || reply != DISK_OK);
+	req = next_command(target, lun, PEER_RC10, reply);
+	req->sector = sector;
+	if (blocks > UINT32_MAX) {
+		req->reply = DISK_OK;
+		req->lba = UINT32_MAX;
+		req = next_command(target, lun, PEER_RC16, reply);
+		req->sector = sector;
+	}
+	req->lba = blocks ? blocks - 1 : 0;
+}
+
+void
+disk_expect(unsigned target, unsigned lun, bool writing, uint64_t first,
+    uint32_t blocks, enum disk_reply reply)
+{
+	uint64_t capacity;
+	uint32_t sector, limit;
+
 	if (target == 0 && lun == 0) {
 		sector = 512;
 		capacity = 4096;
-	} else if (target == 0 && lun == 4) {
+	} else if (target == 0 && (lun == 4 || lun == 7)) {
 		CHECK(!writing);
 		sector = 2048;
-		capacity = 1024;
+		capacity = 2048;
+	} else if (target == 0 && (lun == 8 || lun == 13)) {
+		sector = 512;
+		capacity = lun == 8 ? 0x100001234ULL : 0x100000000ULL;
+	} else if (target == 0 && (lun == 10 || lun == 14)) {
+		sector = 4096;
+		capacity = lun == 10 ? 0x100000044ULL : 0x0100000000000100ULL;
 	} else {
 		CHECK(target == 1 && lun == 63);
 		sector = 4096;
 		capacity = 0x30000000;
 	}
-	CHECK(blocks && (uint64_t)first + blocks <= capacity);
+	CHECK(blocks && first < capacity && blocks <= capacity - first);
 	limit = (128 * 1024) / sector;
 	while (blocks) {
-		struct disk_request *req;
+		struct disk_request *req = next_command(target, lun, PEER_RW,
+		    blocks > limit ? DISK_OK : reply);
 
-		CHECK(host.disk.count < 4);
-		req = &host.disk.request[host.disk.count++];
 		req->sector = sector;
-		req->target = target;
-		req->lun = lun;
 		req->lba = first;
 		req->writing = writing;
 		req->blocks = blocks > limit ? limit : blocks;
 		first += req->blocks;
 		blocks -= req->blocks;
-		req->reply = blocks ? DISK_OK : reply;
 	}
+}
+
+void
+disk_expect_fua(unsigned target, unsigned lun, bool writing, uint64_t first,
+    uint32_t blocks, enum disk_reply reply)
+{
+	unsigned n = host.disk.count;
+
+	disk_expect(target, lun, writing, first, blocks, reply);
+	while (n < host.disk.count)
+		host.disk.request[n++].fua = true;
 }
 
 void

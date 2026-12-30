@@ -65,3 +65,7 @@ $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_discover 1
 $ run [.tests.controller]controller_test.exe
+$ define/user hv_test_cache_loss 1
+$ run [.tests.controller]controller_test.exe
+$ define/user hv_test_sense_loss 1
+$ run [.tests.controller]controller_test.exe
