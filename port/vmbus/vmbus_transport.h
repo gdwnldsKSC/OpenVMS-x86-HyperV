@@ -87,5 +87,6 @@ struct vmbus_transport {
 int vmbus_transport_connect(struct vmbus_softc *, struct vmbus_transport *);
 int vmbus_transport_disconnect(struct vmbus_softc *);
 int vmbus_transport_wait(void *);
+int vmbus_transport_wait_io(void *, bool (*)(void *), void *);
 
 #endif /* VMBUS_TRANSPORT_H */

@@ -29,6 +29,11 @@ struct storvsc_softc {
 	struct vmbus_channel *hs_chan;
 	int (*hs_wait)(void *);
 	void *hs_wait_arg;
+	/* Optional interruptible wait only for submitted SCSI commands.
+	 * Recovery must still consume replies after cancellation. */
+	int (*hs_wait_io)(void *, bool (*)(void *), void *);
+	bool (*hs_cancelled)(void *);
+	void *hs_cancel_arg;
 	uint64_t hs_xactid;
 	uint32_t hs_rescan;	/* Set on a bus notification, cleared by the worker. */
 
@@ -71,6 +76,7 @@ struct storvsc_result {
 	uint32_t vstor_status, transferred, residual;
 	uint8_t srb_status, scsi_status, sense_len;
 	uint8_t sense[SENSE_BUFFER_SIZE];
+	bool reset;	/* LUN recovery attempted, revalidate before reuse. */
 };
 
 /* data points to the first byte of a linear view of the mapped buffer.
@@ -87,6 +93,9 @@ struct storvsc_io {
 
 /* One synchronous command at a time. EISCONN requires a close retry
  * before releasing the mapping. Never replay an unconfirmed write. */
+/* Serialized idle channel only. A reset response does not release
+ * any outstanding command's mapping. */
+int hv_storvsc_reset_lun(struct storvsc_softc *, const struct storvsc_lun *);
 int hv_storvsc_test_unit_ready(struct storvsc_softc *, const struct storvsc_lun *,
     struct storvsc_result *);
 /* Explicit sense goes to io->data. Use io->result.transferred as its

@@ -127,6 +127,12 @@ storvsc_next_id(struct storvsc_softc *sc)
 	return sc->hs_xactid;
 }
 
+/* Reset and original completion share a single receive budget. */
+struct storvsc_drain {
+	uint64_t id;
+	unsigned waits;
+};
+
 /*
  * Serialized counterpart of hv_storvsc_on_channel_callback. A host
  * notification can share a ring event with a command completion. Inspect
@@ -135,7 +141,7 @@ storvsc_next_id(struct storvsc_softc *sc)
  */
 static int
 storvsc_receive(struct storvsc_softc *sc, struct vstor_packet *packet, int size,
-    bool waiting)
+    bool waiting, struct storvsc_drain *drain)
 {
 	struct vmbus_channel *channel = sc->hs_chan;
 	struct vmbus_chanpkt_hdr hdr;
@@ -147,7 +153,16 @@ storvsc_receive(struct storvsc_softc *sc, struct vstor_packet *packet, int size,
 		if (vmbus_rxbr_empty(&channel->ch_rxbr)) {
 			if (!waiting)
 				return (0);
-			ret = sc->hs_wait(sc->hs_wait_arg);
+			if (drain != NULL) {
+				if (!drain->waits)
+					return (ETIMEDOUT);
+				drain->waits--;
+			}
+			if (!drain && sc->hs_cancelled && sc->hs_wait_io)
+				ret = sc->hs_wait_io(sc->hs_wait_arg, sc->hs_cancelled,
+				    sc->hs_cancel_arg);
+			else
+				ret = sc->hs_wait(sc->hs_wait_arg);
 			if (ret != 0)
 				return (ret);
 		}
@@ -165,8 +180,13 @@ storvsc_receive(struct storvsc_softc *sc, struct vstor_packet *packet, int size,
 			return (ret);
 		if (bytes_recvd != size)
 			return (EIO);
-		if (hdr.cph_type == VMBUS_CHANPKT_TYPE_COMP)
+		if (hdr.cph_type == VMBUS_CHANPKT_TYPE_COMP) {
+			if (drain != NULL) {
+				drain->id = request_id;
+				return (0);
+			}
 			return (waiting && request_id == sc->hs_xactid ? 0 : EIO);
+		}
 
 		/* No transaction, completion request or command status. Only
 		 * accept notifications after protocol negotiation succeeds. */
@@ -191,7 +211,7 @@ storvsc_receive(struct storvsc_softc *sc, struct vstor_packet *packet, int size,
 static int
 storvsc_wait(struct storvsc_softc *sc, struct vstor_packet *packet, int size)
 {
-	return (storvsc_receive(sc, packet, size, true));
+	return (storvsc_receive(sc, packet, size, true, NULL));
 }
 
 static int
@@ -485,10 +505,77 @@ hv_storvsc_poll(struct storvsc_softc *sc)
 	    sc->vmstor_proto_version <= 0)
 		return (EINVAL);
 	vmscsi_size_delta = sc->vmscsi_size_delta;
-	ret = storvsc_receive(sc, &packet, VSTOR_PKT_SIZE, false);
+	ret = storvsc_receive(sc, &packet, VSTOR_PKT_SIZE, false, NULL);
 	if (ret != 0)
 		return (storvsc_abort_io(sc, ret));
 	return (0);
+}
+
+/* A reset completion is not a DMA fence. If the original EXECUTESRB
+ * was interrupted, drain both tags in either order. A late response may
+ * retire the mapping but must never turn the failed command into success. */
+static bool
+storvsc_valid_srb(const struct storvsc_softc *sc, const struct vmscsi_req *srb,
+    uint32_t length)
+{
+	return (srb->length == sizeof(*srb) - sc->vmscsi_size_delta &&
+	    SRB_STATUS(srb->srb_status) != SRB_STATUS_PENDING &&
+	    srb->transfer_len <= length &&
+	    (!(srb->srb_status & SRB_STATUS_AUTOSENSE_VALID) ||
+	    srb->sense_info_len <= sc->sense_buffer_size));
+}
+
+/* Use FreeBSD's in-band reset pattern, scoped to the affected LUN.
+ * There is no per-tag abort operation in the negotiated VSTOR protocol.
+ * This function never calls the normal SCSI command or retry path. */
+static int
+storvsc_reset(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    uint64_t original, uint32_t length)
+{
+	struct vstor_packet packet = { 0 };
+	struct storvsc_drain drain = { 0 };
+	struct vmscsi_req *srb = &packet.u.vm_srb;
+	int vmscsi_size_delta = sc->vmscsi_size_delta;
+	uint64_t reset = storvsc_next_id(sc);
+	int ret, status = 0;
+
+	packet.operation = VSTOR_OPERATION_RESETLUN;
+	packet.flags = REQUEST_COMPLETION_FLAG;
+	srb->port = dev->port;
+	srb->path_id = dev->path_id;
+	srb->target_id = dev->target_id;
+	srb->lun = dev->lun;
+	ret = vmbus_chan_send(sc->hs_chan, VMBUS_CHANPKT_TYPE_INBAND,
+	    VMBUS_CHANPKT_FLAG_RC, &packet, VSTOR_PKT_SIZE, reset);
+	if (ret)
+		return (original ? storvsc_abort_io(sc, ret) : ret);
+
+	drain.waits = original ? 2 : 1;
+	while (reset || original) {
+		ret = storvsc_receive(sc, &packet, VSTOR_PKT_SIZE, true, &drain);
+		if (ret)
+			return (storvsc_abort_io(sc, ret));
+		if (!drain.id || packet.operation != VSTOR_OPERATION_COMPLETEIO)
+			return (storvsc_abort_io(sc, EIO));
+		if (drain.id == reset) {
+			/* Control completions carry VSTOR status, no SCSI data. */
+			status = packet.status ? EIO : 0;
+			reset = 0;
+		} else if (drain.id == original && storvsc_valid_srb(sc, srb, length))
+			original = 0;
+		else
+			return (storvsc_abort_io(sc, EIO));
+	}
+	return (status);
+}
+
+int
+hv_storvsc_reset_lun(struct storvsc_softc *sc, const struct storvsc_lun *dev)
+{
+	if (sc == NULL || dev == NULL || sc->hs_chan == NULL || !sc->hs_chan->ch_opened ||
+	    sc->vmstor_proto_version <= 0 || sc->hs_wait == NULL)
+		return (EINVAL);
+	return (storvsc_reset(sc, dev, 0, 0));
 }
 
 static int
@@ -501,25 +588,33 @@ hv_storvsc_on_iocompletion(struct storvsc_softc *sc,
 	if (vstor_packet->operation != VSTOR_OPERATION_COMPLETEIO)
 		return (storvsc_abort_io(sc, EIO));
 	result->vstor_status = vstor_packet->status;
-	if (result->vstor_status != 0)
-		return (EIO);
-
-	if (vm_srb->length != sizeof(*vm_srb) - sc->vmscsi_size_delta ||
-	    vm_srb->transfer_len > result->residual)
+	if (!storvsc_valid_srb(sc, vm_srb, result->residual))
 		return (storvsc_abort_io(sc, EIO));
 	result->scsi_status = vm_srb->scsi_status;
 	result->srb_status = vm_srb->srb_status;
+	/* A host can return a failing NTSTATUS alongside the SRB error.
+	 * Never credit bytes for an aborted or timed-out operation. */
+	srb_status = SRB_STATUS(vm_srb->srb_status);
+	switch (srb_status) {
+	case SRB_STATUS_ABORTED:
+	case SRB_STATUS_ABORT_FAILED:
+	case SRB_STATUS_REQUEST_FLUSHED:
+		return (ECANCELED);
+	case SRB_STATUS_TIMEOUT:
+	case SRB_STATUS_COMMAND_TIMEOUT:
+	case SRB_STATUS_SELECTION_TIMEOUT:
+		return (ETIMEDOUT);
+	}
+	if (result->vstor_status != 0)
+		return (EIO);
 	if (vm_srb->scsi_status == SCSI_STATUS_CHECK_COND &&
 	    (vm_srb->srb_status & SRB_STATUS_AUTOSENSE_VALID)) {
-		if (vm_srb->sense_info_len > sc->sense_buffer_size)
-			return (storvsc_abort_io(sc, EIO));
 		memcpy(result->sense, vm_srb->u.sense_data,
 		    vm_srb->sense_info_len);
 		result->sense_len = vm_srb->sense_info_len;
 	}
 
 	/* Use storvsc_io_done's residual rules without the CAM callbacks. */
-	srb_status = SRB_STATUS(vm_srb->srb_status);
 	if (srb_status == SRB_STATUS_SUCCESS ||
 	    srb_status == SRB_STATUS_DATA_OVERRUN) {
 		result->transferred = vm_srb->transfer_len;
@@ -536,9 +631,6 @@ hv_storvsc_on_iocompletion(struct storvsc_softc *sc,
 	case SRB_STATUS_INVALID_LUN:
 	case SRB_STATUS_INVALID_TARGET_ID:
 		return (ENXIO);
-	case SRB_STATUS_TIMEOUT:
-	case SRB_STATUS_COMMAND_TIMEOUT:
-		return (ETIMEDOUT);
 	default:
 		return (EIO);
 	}
@@ -572,15 +664,33 @@ storvsc_command(struct storvsc_softc *sc, const struct storvsc_lun *dev,
 	}
 	create_storvsc_request(&request, dev, cdb, cdb_len, direction,
 	    vmscsi_size_delta == 0);
+	if (sc->hs_cancelled && sc->hs_cancelled(sc->hs_cancel_arg))
+		return (EINTR);
 	io->result.residual = (uint32_t)length;
 	ret = hv_storvsc_io_request(sc, &request);
 	if (ret != 0)
 		return (ret);
 
 	ret = storvsc_wait(sc, &reply, VSTOR_PKT_SIZE);
+	if (ret == ETIMEDOUT || ret == EINTR) {
+		/* The host still owns the original mapping. Abort locally,
+		 * issue exactly one reset and wait for both terminal replies. */
+		io->result.reset = true;
+		if (storvsc_reset(sc, dev, sc->hs_xactid, (uint32_t)length) == EISCONN)
+			return (EISCONN);
+		return (ret);
+	}
 	if (ret != 0)
 		return (storvsc_abort_io(sc, ret));
-	return (hv_storvsc_on_iocompletion(sc, &reply, &io->result));
+	ret = hv_storvsc_on_iocompletion(sc, &reply, &io->result);
+	if (ret == ETIMEDOUT || (ret == ECANCELED &&
+	    SRB_STATUS(io->result.srb_status) == SRB_STATUS_ABORT_FAILED)) {
+		/* Matched command completion. Only the reset tag is pending. */
+		io->result.reset = true;
+		if (hv_storvsc_reset_lun(sc, dev) == EISCONN)
+			return (EISCONN);
+	}
+	return (ret);
 }
 
 int

@@ -192,6 +192,14 @@ setup(struct transport_peer *host)
 	host->control.pages = 4;
 }
 
+static bool
+cancel_wait(void *arg)
+{
+	unsigned *calls = arg;
+
+	return (++*calls >= 2);
+}
+
 static void
 exchange(struct transport_peer *host, unsigned monitor)
 {
@@ -206,6 +214,7 @@ exchange(struct transport_peer *host, unsigned monitor)
 	uint8_t *trigger = (uint8_t *)host->pages[4] + 32;
 	uint64_t id;
 	boolean_t signal;
+	unsigned checks = 0;
 	int length = sizeof(bytes);
 
 	setup(host);
@@ -247,6 +256,8 @@ exchange(struct transport_peer *host, unsigned monitor)
 	put(shared, 2);
 	put(trigger, 4);
 	put(flags, 0x21);
+	CHECK(vmbus_transport_wait_io(&ch, cancel_wait, &checks) == EINTR);
+	CHECK(checks == 2 && word(flags) == 1);
 	CHECK(vmbus_transport_wait(&ch) == ETIMEDOUT && word(flags) == 1);
 
 	/* Ring data without a new interrupt must still wake the caller. */
@@ -265,6 +276,7 @@ exchange(struct transport_peer *host, unsigned monitor)
 		CHECK(word(flags) == 1 && host->intr.pending == VMBUS_INTR_CHANNEL);
 	}
 	vmbus_txbr_set_pending_snd_sz(&tx, FRAME - 32);
+	CHECK(vmbus_transport_wait_io(&ch, cancel_wait, &checks) == 0 && checks == 2);
 	CHECK(vmbus_transport_wait(&ch) == 0 && host->intr.pending == 0);
 	host->fail_signal = true;
 	CHECK(vmbus_chan_recv(&ch, bytes, &length, &id) == 0);
@@ -345,6 +357,7 @@ main(void)
 	puts("PASS  VMBus contact, SINT2 offers, EOM and signal events");
 	exchange(&host, 127);
 	puts("PASS  VMBus monitor triggers, event flags and ring polling");
+	puts("PASS  interruptible storage wait and queued completion priority");
 	failures(&host);
 	puts("PASS  VMBus contact errors, page ownership and unload retry");
 	return EXIT_SUCCESS;

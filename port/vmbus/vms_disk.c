@@ -206,8 +206,10 @@ resolve_sense(struct storvsc_softc *stor, const struct storvsc_lun *dev,
 		return (ret);
 	memset(io.data, 0, io.length);
 	ret = hv_storvsc_request_sense(stor, dev, &io);
-	if (ret)
+	if (ret) {
+		r->reset = io.result.reset;
 		return (ret);
+	}
 	r->sense_len = io.result.transferred;
 	memcpy(r->sense, io.data, r->sense_len);
 	return (error);
@@ -253,6 +255,15 @@ completion_error(struct hv_disks *set, struct hv_unit *unit,
 	if (error == EISCONN ||
 	    set->storage->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION) {
 		hv_disk_shutdown(set);
+	} else if (result->reset || error == EINTR || error == ECANCELED) {
+		/* A reset can change readiness or media. Keep other LUNs live.
+		 * A pre-submit cancellation has no outstanding command. */
+		if (result->reset)
+			invalidate(unit);
+		if (error == EINTR)
+			return (SS$_CANCEL);
+		if (error == ECANCELED)
+			return (SS$_ABORT);
 	} else if (sense_is(result, 7, 0x27, -1)) {
 		/* Current DATA PROTECT, all write-protection qualifiers. */
 		((UCB *)unit)->ucb$l_devchar |= DEV$M_SWL;
@@ -375,7 +386,7 @@ hv_disk_packack(struct hv_disks *set, struct hv_unit *unit)
 	error = read_media(set->storage, &dev, &set->data, &io, !valid);
 	if (error) {
 		status = completion_error(set, unit, &io.result, error);
-		if (ucb->ucb$v_online && unit->lun->blocks)
+		if (ucb->ucb$v_online && unit->lun->blocks && error != EINTR && error != ECANCELED)
 			invalidate(unit);
 		return (status);
 	}
@@ -397,6 +408,8 @@ hv_disk_packack(struct hv_disks *set, struct hv_unit *unit)
 		}
 		if (error || !same_id(&unit->lun->id, &dev.id)) {
 			invalidate(unit);
+			if (error == EINTR || error == ECANCELED)
+				return (error == EINTR ? SS$_CANCEL : SS$_ABORT);
 			set->storage->hs_rescan = 1;
 			return (error == ETIMEDOUT ? SS$_TIMEOUT : SS$_MEDOFL);
 		}
@@ -567,7 +580,7 @@ report_luns(struct hv_disks *set, struct storvsc_softc *stor,
 		return (error);
 	/* This command may have consumed a medium change on LUN zero.
 	 * A successful fallback TUR must not hide it from a valid volume. */
-	*changed = unready(&io.result) ||
+	*changed = io.result.reset || unready(&io.result) ||
 	    (io.result.scsi_status == 2 && !current(&io.result));
 	set->target_mask = UINT64_MAX;
 	return (0);
@@ -626,7 +639,7 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 		if (stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
 			return (error ? error : EIO);
 		if (error) {
-			if (boot || error == EISCONN)
+			if (error == EISCONN || (boot && error != ETIMEDOUT && error != ECANCELED))
 				return (error);
 			slot->uncertain = true;
 		} else if (!lun && changed && slot->present && slot->detected &&

@@ -280,33 +280,23 @@ transfer(struct hv_disks *set, struct hv_unit *unit, IRP *irp, bool writing, int
 	return (status);
 }
 
-/* One active IRP per UCB. All forks run with the same IOLOCK8 held, so
- * the primary ring and bounce buffer are serialized across units. */
-void
-hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
+/* Recheck the executive cancel bit before each split command and on
+ * every empty-ring poll. Recovery itself is not interruptible. */
+static bool
+cancelled(void *arg)
 {
-	struct hv_slot *slot = (struct hv_slot *)fork;
-	UCB *ucb = (UCB *)slot->unit;
-	IRP *irp = ucb->ucb$l_irp;
-	struct hv_disks *set;
-	uint64_t lbn;
-	bool writing, ready;
-	int status, moved = 0;
+	return (((volatile UCB *)arg)->ucb$v_cancel != 0);
+}
 
-	if (irp == NULL || irp != (IRP *)(intptr_t)fr3)
-		return;
-	set = hv_qio_target(ucb);
-	ready = set != NULL && !ucb->ucb$v_cancel && hv_qio_ready();
-	if (ucb->ucb$v_cancel)
-		status = SS$_CANCEL;
-	else if (!ready)
-		status = SS$_DEVOFFLINE;
-	else if (irp->irp$q_media != atomic_load_acq_32(&slot->unit->generation))
-		status = SS$_VOLINV;
-	else if (hv_rescan_needed()) {
-		slot->held = irp;
-		return;
-	} else if (irp->irp$l_func == IO$_FLUSH)
+static int
+active_qio(struct hv_disks *set, struct hv_slot *slot, IRP *irp, int *moved)
+{
+	UCB *ucb = (UCB *)slot->unit;
+	uint64_t lbn;
+	bool writing;
+	int status;
+
+	if (irp->irp$l_func == IO$_FLUSH)
 		status = ucb->ucb$v_valid ? flush_disk(set, slot->unit) : SS$_VOLINV;
 	else if (irp->irp$l_func == IO$_PACKACK)
 		status = hv_disk_packack(set, slot->unit);
@@ -326,10 +316,47 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 			status = check_address(ucb, irp, irp->irp$l_bcnt, &lbn);
 		if (status == SS$_NORMAL && irp->irp$l_bcnt) {
 			irp->irp$q_media = lbn;
-			status = transfer(set, slot->unit, irp, writing, &moved);
+			status = transfer(set, slot->unit, irp, writing, moved);
 		}
 		if (status == SS$_NORMAL && writing && flush_after(irp))
 			status = flush_disk(set, slot->unit);
+	}
+	return (status);
+}
+
+/* One active IRP per UCB. All forks run with the same IOLOCK8 held, so
+ * the primary ring and bounce buffer are serialized across units. */
+void
+hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
+{
+	struct hv_slot *slot = (struct hv_slot *)fork;
+	UCB *ucb = (UCB *)slot->unit;
+	IRP *irp = ucb->ucb$l_irp;
+	struct hv_disks *set;
+	bool ready;
+	int status, moved = 0;
+
+	if (irp == NULL || irp != (IRP *)(intptr_t)fr3)
+		return;
+	set = hv_qio_target(ucb);
+	ready = set != NULL && !ucb->ucb$v_cancel && hv_qio_ready();
+	if (ucb->ucb$v_cancel)
+		status = SS$_CANCEL;
+	else if (!ready)
+		status = SS$_DEVOFFLINE;
+	else if (irp->irp$q_media != atomic_load_acq_32(&slot->unit->generation))
+		status = SS$_VOLINV;
+	else if (hv_rescan_needed()) {
+		slot->held = irp;
+		return;
+	} else {
+		/* Only this serialized worker uses the channel. Drop the UCB
+		 * reference before REQCOM can dispatch another request. */
+		set->storage->hs_cancel_arg = ucb;
+		set->storage->hs_cancelled = cancelled;
+		status = active_qio(set, slot, irp, &moved);
+		set->storage->hs_cancelled = NULL;
+		set->storage->hs_cancel_arg = NULL;
 	}
 	if (ready)
 		hv_rescan_needed();

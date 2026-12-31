@@ -476,6 +476,13 @@ child_stale_report(void)
 }
 
 void
+disk_expect_reset(unsigned target, unsigned lun, enum disk_reply reply)
+{
+	CHECK(reply == DISK_OK || reply == DISK_UNSUPPORTED);
+	next_command(target, lun, PEER_RESET, reply);
+}
+
+void
 disk_expect_flush(unsigned target, unsigned lun, enum disk_reply reply)
 {
 	next_command(target, lun, PEER_FLUSH, reply);

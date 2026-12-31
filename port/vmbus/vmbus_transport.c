@@ -143,6 +143,12 @@ vmbus_signal(struct vmbus_channel *chan)
 int
 vmbus_transport_wait(void *channel)
 {
+	return (vmbus_transport_wait_io(channel, NULL, NULL));
+}
+
+int
+vmbus_transport_wait_io(void *channel, bool (*cancelled)(void *), void *arg)
+{
 	struct vmbus_channel *chan = channel;
 	struct vmbus_transport *t;
 	volatile uint32_t *flags;
@@ -165,6 +171,10 @@ vmbus_transport_wait(void *channel)
 				vmbus_clear_bits(&t->intr->pending, VMBUS_INTR_CHANNEL);
 			return (0);
 		}
+		/* Consume an available completion before honoring a racing
+		 * cancellation. The caller still owns the posted command. */
+		if (cancelled && cancelled(arg))
+			return (EINTR);
 		if (chan->ch_signal_error != 0)
 			return (chan->ch_signal_error);
 		if (left-- == 0)

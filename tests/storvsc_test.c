@@ -12,7 +12,8 @@ enum io_reply {
 	GOOD_IO, SHORT_IO, SHORT_ADDITIONAL, LARGE_DISK, ZERO_SIZE, PROTECTED_DISK, SENSE,
 	CHECK_ONLY, DESC_SENSE, SHORT_DESC, SHORT_HEADER, FULL_OVERRUN, UNKNOWN_SENSE,
 	NO_LUN, BUSY_IO, VSTOR_ERROR, OVERRUN, BAD_SENSE, BAD_SRB, OLD_IO, NO_IO,
-	NOTIFY_BURST, NOTIFY_ONLY
+	NOTIFY_BURST, NOTIFY_ONLY, RESET_OK, RESET_REJECT, ABORTED_IO,
+	RESET_FIRST, ORIGINAL_FIRST, DUPLICATE_RESET
 };
 
 enum { FRAMES = 33, OFFSET = FRAME - 3, MAX_IO = 128 * 1024 };
@@ -28,6 +29,8 @@ struct scsi_peer {
 	const uint8_t *report;
 	unsigned report_bytes;
 	enum io_reply reply;
+	unsigned recovery;
+	uint64_t delayed_id;
 };
 
 /* Resolve each guest frame from the packet for both data directions. */
@@ -86,6 +89,61 @@ post_notice(struct storage_peer *host, unsigned type, unsigned op, uint64_t id,
 	CHECK(!!signal == empty);
 }
 
+/* The first recovery wait consumes the single RESETLUN. The second
+ * must never find another command, including a replayed write. */
+static int
+reset_step(struct scsi_peer *disk)
+{
+	struct storage_peer *host = disk->host;
+	unsigned size = host->accepted >= 0x0501 ? 64 : 48;
+	uint8_t packet[80], reply[80] = { 0 };
+	uint64_t id;
+	struct iovec iov;
+	boolean_t signal;
+	bool original;
+	unsigned i;
+
+	CHECK(disk->recovery == 1 || disk->recovery == 2);
+	if (disk->recovery++ == 1) {
+		CHECK(vmbus_rxbr_available(&host->rx) == size + 24);
+		CHECK(!vmbus_rxbr_read(&host->rx, packet, size + 16, 0, &signal));
+		CHECK(word(packet) == 0x00020006 && word(packet + 4) == (0x10000 | ((size + 16) / 8)));
+		memcpy(&id, packet + 8, sizeof(id));
+		CHECK(id && id != host->last_id);
+		host->last_id = id;
+		CHECK(word(packet + 16) == 4 && word(packet + 20) == 1);
+		CHECK(!word(packet + 24) && !word(packet + 28));
+		CHECK(word(packet + 32) == (0x0005022a | (disk->lun << 24)));
+		for (i = 36; i < size + 16; i++)
+			CHECK(!packet[i]);
+		original = disk->reply == ORIGINAL_FIRST;
+	} else {
+		CHECK(vmbus_rxbr_empty(&host->rx));
+		if (disk->reply == NO_IO)
+			return (ETIMEDOUT);	/* reset ACK alone is insufficient */
+		CHECK(disk->reply == RESET_FIRST || disk->reply == ORIGINAL_FIRST ||
+		    disk->reply == DUPLICATE_RESET);
+		original = disk->reply == RESET_FIRST;
+	}
+	id = original ? disk->delayed_id : host->last_id;
+	put(reply, 0x0002000b);
+	put(reply + 4, (size + 16) / 8);
+	memcpy(reply + 8, &id, sizeof(id));
+	put(reply + 16, 1);
+	if (original) {
+		reply[28] = size - 12;
+		reply[30] = 1;
+		put(reply + 40, disk->length);
+	} else if (disk->reply == RESET_REJECT)
+		put(reply + 24, 0xc000000d);
+	if (disk->reply == ORIGINAL_FIRST && !original)
+		post_notice(host, 6, 11, 0, false);
+	iov.iov_base = (char *)reply;
+	iov.iov_len = size + 16;
+	CHECK(!vmbus_txbr_write(&host->tx, &iov, 1, &signal));
+	return (0);
+}
+
 static int
 scsi_step(void *arg)
 {
@@ -102,6 +160,8 @@ scsi_step(void *arg)
 	struct iovec iov;
 	boolean_t signal;
 
+	if (disk->recovery)
+		return (reset_step(disk));
 	/* TEST UNIT READY and SYNCHRONIZE CACHE travel in-band without a GPA list. */
 	count = no_data ? 0 : (OFFSET + actual + FRAME - 1) / FRAME;
 	CHECK(count <= FRAMES && actual <= MAX_IO);
@@ -281,8 +341,17 @@ scsi_step(void *arg)
 	case BAD_SRB:
 		reply[28]--;
 		break;
+	case ABORTED_IO:
+		reply[30] = 2;	/* SRB_STATUS_ABORTED */
+		actual = 0;
+		break;
 	case NO_IO:
-		return ETIMEDOUT;
+	case RESET_FIRST:
+	case ORIGINAL_FIRST:
+	case DUPLICATE_RESET:
+		disk->delayed_id = id;
+		disk->recovery = 1;
+		return (disk->reply == ORIGINAL_FIRST ? EINTR : ETIMEDOUT);
 	default:
 		break;
 	}
@@ -857,6 +926,59 @@ exercise_large_disk(struct storvsc_softc *sc, struct scsi_peer *disk,
 }
 
 static void
+exercise_recovery(struct storvsc_softc *sc, struct scsi_peer *disk,
+    const struct storvsc_lun *dev, struct storvsc_io *io)
+{
+	static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 16, 0, 0, 1, 0 };
+	static const uint8_t write[10] = { 0x2a, 0, 0, 0, 0, 16, 0, 0, 1, 0 };
+	uint64_t id = sc->hs_xactid;
+	unsigned i;
+
+	disk->length = dev->block_size;
+	disk->cdb = read;
+	CHECK(hv_storvsc_reset_lun(sc, NULL) == EINVAL);
+	CHECK(hv_storvsc_reset_lun(NULL, dev) == EINVAL);
+	CHECK(sc->hs_xactid == id && vmbus_rxbr_empty(&disk->host->rx));
+	disk->recovery = 1;
+	disk->reply = RESET_REJECT;
+	CHECK(hv_storvsc_reset_lun(sc, dev) == EIO && disk->recovery == 2);
+	CHECK(sc->hs_chan->ch_opened && sc->hs_xactid == id + 1);
+	disk->recovery = 1;
+	disk->reply = RESET_OK;
+	CHECK(!hv_storvsc_reset_lun(sc, dev) && disk->recovery == 2);
+	CHECK(sc->hs_xactid == id + 2);
+	disk->recovery = 0;
+	disk->reply = ABORTED_IO;
+	CHECK(hv_storvsc_read_10(sc, dev, io, 16, 1) == ECANCELED);
+	CHECK(!io->result.reset && !io->result.transferred && io->result.srb_status == 2);
+	CHECK(sc->hs_xactid == id + 3);
+
+	/* Complete late in both orders. The late success cannot change the
+	 * failed request's byte count or become the next request's reply. */
+	sc->hs_rescan = 0;
+	if (!disk->lun) {
+		disk->cdb = write;
+		disk->reply = RESET_FIRST;
+		for (i = 0; i < disk->length; i++)
+			io->data[i] = write_byte(i);
+		CHECK(hv_storvsc_write_10(sc, dev, io, 16, 1) == ETIMEDOUT);
+	} else {
+		disk->reply = ORIGINAL_FIRST;
+		CHECK(hv_storvsc_read_10(sc, dev, io, 16, 1) == EINTR);
+		CHECK(sc->hs_rescan);
+		sc->hs_rescan = 0;
+	}
+	CHECK(io->result.reset && !io->result.transferred && io->result.residual == disk->length);
+	CHECK(sc->hs_chan->ch_opened && disk->recovery == 3 && sc->hs_xactid == id + 5);
+	CHECK(vmbus_rxbr_empty(&disk->host->rx) && vmbus_txbr_empty(&disk->host->tx));
+	disk->recovery = 0;
+	disk->cdb = read;
+	disk->reply = GOOD_IO;
+	CHECK(!hv_storvsc_read_10(sc, dev, io, 16, 1));
+	CHECK(sc->hs_xactid == id + 6 && !io->result.reset && io->result.transferred == disk->length);
+}
+
+static void
 exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
     struct peer *control)
 {
@@ -955,6 +1077,7 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 			exercise_writes(sc, &disk, &dev, &io);
 			exercise_cache(sc, &disk, &dev, &io);
 		}
+		exercise_recovery(sc, &disk, &dev, &io);
 	}
 
 	/* Refuse invalid CDBs, geometry, buffer limits and mappings locally. */
@@ -1030,6 +1153,8 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 	} else {
 		CHECK(hv_storvsc_read_10(sc, &dev, &io, 16, 1) ==
 		    (disk.reply == NO_IO ? ETIMEDOUT : EIO));
+		if (disk.reply == NO_IO)
+			CHECK(disk.recovery == 3 && io.result.reset && !io.result.transferred);
 	}
 	CHECK(!sc->hs_chan->ch_opened && sc->hs_chan->ch_bufring_gpadl == 0);
 	CHECK(sc->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION);
@@ -1067,8 +1192,30 @@ bad_flush(struct storvsc_softc *sc, struct storage_peer *host)
 }
 
 enum final_test {
-	NORMAL_CLOSE, BAD_FLUSH, UNKNOWN_NOTICE, SHORT_NOTICE, TAGGED_NOTICE, IDLE_COMPLETION
+	NORMAL_CLOSE, BAD_FLUSH, UNKNOWN_NOTICE, SHORT_NOTICE, TAGGED_NOTICE, IDLE_COMPLETION,
+	BAD_RECOVERY
 };
+
+static void
+bad_recovery(struct storvsc_softc *sc, struct storage_peer *host)
+{
+	static const uint8_t ready[6] = { 0 };
+	struct storvsc_lun dev = { 42, 2, 5, 0 };
+	struct scsi_peer disk = { 0 };
+	struct storvsc_result result;
+	uint64_t id = sc->hs_xactid;
+
+	disk.host = host;
+	disk.cdb = ready;
+	disk.reply = DUPLICATE_RESET;
+	sc->hs_wait = scsi_step;
+	sc->hs_wait_arg = &disk;
+	CHECK(hv_storvsc_test_unit_ready(sc, &dev, &result) == ETIMEDOUT);
+	CHECK(disk.recovery == 3 && result.reset && !sc->hs_chan->ch_opened);
+	CHECK(sc->hs_xactid == id + 2 && sc->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION);
+	sc->hs_wait = host_step;
+	sc->hs_wait_arg = host;
+}
 
 static void
 bad_notice(struct storvsc_softc *sc, struct storage_peer *host, enum final_test test)
@@ -1162,6 +1309,8 @@ exercise_connection(struct storvsc_softc *sc, unsigned version, unsigned queries
 		CHECK((uint32_t)props->unique_id == 0x76543210);
 		if (response == TEST_SCSI)
 			exercise_scsi(sc, &host, &control);
+		else if (test == BAD_RECOVERY)
+			bad_recovery(sc, &host);
 		else if (test == BAD_FLUSH)
 			bad_flush(sc, &host);
 		else if (test != NORMAL_CLOSE)
@@ -1218,6 +1367,10 @@ main(void)
 	puts("PASS  33-frame reads, transfer limits, sense and failed completions");
 	puts("PASS  WRITE(10) data-out, 33-frame payload, limits, write protection and short completion");
 	puts("PASS  READ CAPACITY(16), READ(16) and WRITE(16), high LBAs, FUA and overflow checks");
+	puts("PASS  LUN reset addressing, rejection and terminal host abort");
+	puts("PASS  late read and write completions in either reset order, notices and no replay");
+	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, BAD_RECOVERY);
+	puts("PASS  bounded recovery closes on missing original completion or duplicate reset ACK");
 	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, BAD_FLUSH);
 	exercise_connection(&sc, 0x0200, 5, ACCEPT, 0, 8, BAD_FLUSH);
 	puts("PASS  SYNCHRONIZE CACHE(10), FUA reads and writes, cache errors and no silent retries");

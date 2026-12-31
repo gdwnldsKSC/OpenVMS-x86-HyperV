@@ -10,7 +10,7 @@
 
 enum disk_command {
 	PEER_RW, PEER_FLUSH, PEER_TUR, PEER_SENSE, PEER_RC10, PEER_RC16, PEER_INQUIRY,
-	PEER_DEVICE_ID, PEER_SERIAL, PEER_REPORT
+	PEER_DEVICE_ID, PEER_SERIAL, PEER_REPORT, PEER_RESET
 };
 
 struct disk_request {
@@ -29,6 +29,7 @@ struct disk_peer {
 	struct disk_request request[12];
 	struct lun_identity identity[2];
 	unsigned count, calls, notify;
+	uint64_t delayed;
 	uint64_t first;
 	uint32_t bytes;
 	uint8_t image[DISK_FRAMES * FRAME];
@@ -205,7 +206,8 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 
 	CHECK(storage->accepted && !storage->next && peer->mapped && peer->calls < peer->count);
 	req = &peer->request[peer->calls++];
-	nodata = req->command == PEER_FLUSH || req->command == PEER_TUR;
+	nodata = req->command == PEER_FLUSH || req->command == PEER_TUR ||
+	    req->command == PEER_RESET;
 	total = vmbus_rxbr_available(&storage->rx);
 	CHECK(total >= (nodata ? 16 : 40) + size + 8 && total <= sizeof(packet) + 8);
 	total -= 8;	/* trailing ring index */
@@ -232,6 +234,23 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 	}
 
 	vstor = packet + hlen;
+	put(reply, 0x0002000b);
+	put(reply + 4, (16 + size) / 8);
+	put(reply + 16, 1);
+	if (req->command == PEER_RESET) {
+		/* RESETLUN is an in-band control, with no CDB or transfer.
+		 * A reset reply carries only the VSTOR completion status. */
+		uint8_t expected[64] = { 0 };
+
+		put(expected, 4);
+		put(expected + 4, 1);
+		expected[18] = req->target;
+		expected[19] = req->lun;
+		CHECK(!memcmp(vstor, expected, size));
+		if (req->reply == DISK_UNSUPPORTED)
+			put(reply + 24, 0xc00000bb);	/* STATUS_NOT_SUPPORTED */
+		goto complete;
+	}
 	cdb = vstor + 28;
 	CHECK(word(vstor) == 3 && word(vstor + 4) == 1 && word(vstor + 8) == 0);
 	CHECK(word(vstor + 12) == size - 12 && !vstor[16] && !vstor[17]);
@@ -269,9 +288,6 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		CHECK(word(vstor + 56) == 60 && !word(vstor + 60));
 	}
 
-	put(reply, 0x0002000b);
-	put(reply + 4, (16 + size) / 8);
-	put(reply + 16, 1);
 	reply[28] = size - 12;
 	reply[30] = 1;
 	switch (req->reply) {
@@ -327,6 +343,31 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		reply[30] = 9;	/* SRB_STATUS_TIMEOUT */
 		bytes = 0;
 		break;
+	case DISK_ABORTED:
+		put(reply + 24, 0xc0000120);	/* STATUS_CANCELLED */
+		reply[30] = 2;
+		bytes = 0;
+		break;
+	case DISK_ABORT_FAILED:
+		reply[30] = 3;
+		bytes = 0;
+		break;
+	case DISK_CMD_TIMEOUT:
+		put(reply + 24, 0xc00000b5);	/* STATUS_IO_TIMEOUT */
+		reply[30] = 0x0b;
+		bytes = 0;
+		break;
+	case DISK_CANCEL_WAIT:
+	case DISK_TIMEOUT_WAIT:
+		/* No response until the client has posted RESETLUN. */
+		CHECK(req->command == PEER_RW && !req->writing && !peer->delayed);
+		peer->delayed = storage->last_id = id;
+		if (req->reply == DISK_CANCEL_WAIT)
+			disk_cancel_active();
+		return;
+	case DISK_CANCEL_AFTER:
+		CHECK(req->command == PEER_RW && req->writing);
+		break;
 	case DISK_OK:
 		if (req->command == PEER_REPORT) {
 			CHECK(!req->lun && req->listed <= 3);
@@ -365,6 +406,7 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 	}
 	if (bytes && req->command == PEER_RW)
 		disk_transfer(peer, req, packet, bytes);
+complete:
 	memcpy(reply + 8, &id, sizeof(id));
 	storage->last_id = id;
 	put(reply + 40, bytes);
@@ -377,6 +419,18 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 	CHECK(vmbus_txbr_write(&storage->tx, &iov, 1, &signal) == 0);
 	CHECK(!!signal == !peer->notify);
 	peer->notify = 0;
+	if (peer->delayed) {
+		/* Acknowledge reset first. Only this second packet retires
+		 * the DMA request. No second interrupt should be necessary. */
+		CHECK(req->command == PEER_RESET && !word(reply + 24));
+		memcpy(reply + 8, &peer->delayed, sizeof(peer->delayed));
+		reply[28] = size - 12;
+		reply[30] = 2;
+		CHECK(!vmbus_txbr_write(&storage->tx, &iov, 1, &signal) && !signal);
+		peer->delayed = 0;
+	}
+	if (req->reply == DISK_CANCEL_AFTER)
+		disk_cancel_active();
 }
 
 #endif /* DISK_PEER_H */

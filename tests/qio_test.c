@@ -55,6 +55,14 @@ static bool hold_queue;
 static struct exchange *active = &primary;
 #define q (*active)
 
+/* The peer has queued a good completion for the first split write. */
+void
+disk_cancel_active(void)
+{
+	CHECK(q.ucb->ucb$l_irp == &q.irp && !q.completions);
+	q.ucb->ucb$v_cancel = 1;
+}
+
 CPU *
 vms_test_cpu(void)
 {
@@ -492,10 +500,29 @@ flush_case(struct hv_unit *unit, enum disk_reply reply, unsigned status)
 {
 	prepare(unit, IO$_FLUSH, 0, 0);
 	disk_expect_flush(unit->lun->target_id, unit->lun->lun, reply);
+	if (reply == DISK_TIMEOUT)
+		disk_expect_reset(unit->lun->target_id, unit->lun->lun, DISK_OK);
 	issue();
 	CHECK(!q.locks && q.pending);
 	service();
-	verify(status, 0, 0, 1);
+	verify(status, 0, 0, reply == DISK_TIMEOUT ? 2 : 1);
+}
+
+static void packack(struct hv_unit *, unsigned, unsigned);
+
+static void
+recover_volume(struct hv_unit *unit, uint64_t blocks, unsigned sector)
+{
+	const struct storvsc_lun *dev = unit->lun;
+	UCB *u = (UCB *)unit;
+
+	CHECK(u->ucb$v_online && !u->ucb$v_valid && !unit->disk.ucb$q_maxblock_64);
+	CHECK(!dev->blocks && !dev->block_size);
+	reject(unit, IO$_READLBLK, 512, 0, SS$_MEDOFL);
+	disk_expect_tur(dev->target_id, dev->lun, DISK_OK);
+	disk_expect_capacity(dev->target_id, dev->lun, blocks, sector, DISK_OK);
+	packack(unit, SS$_NORMAL, 2);
+	CHECK(dev->blocks == blocks && dev->block_size == sector);
 }
 
 /* Queue two requests while the device is busy. A high priority flush
@@ -579,6 +606,7 @@ test_cache(struct hv_unit *disk, struct hv_unit *large, struct hv_unit *dvd, boo
 	CHECK(stable[0] == 0x23);
 	flush_case(disk, DISK_ERROR, SS$_FLUSHFAIL);
 	flush_case(disk, DISK_TIMEOUT, SS$_TIMEOUT);
+	recover_volume(disk, 4096, 512);
 	flush_case(disk, DISK_UNSUPPORTED, SS$_FLUSHFAIL);
 	CHECK(stable[0] == 0x23);
 	u->ucb$l_devchar |= DEV$M_SWL;
@@ -792,6 +820,96 @@ packack(struct hv_unit *unit, unsigned status, unsigned calls)
 		CHECK(!unit->lun->blocks && !unit->lun->block_size && !unit->disk.ucb$q_maxblock_64);
 		CHECK(!q.ucb->ucb$b_sectors && !q.ucb->ucb$b_tracks && !q.ucb->ucb$w_cylinders);
 	}
+}
+
+void
+test_recovery(struct hv_unit *units)
+{
+	struct hv_unit *disk = &units[1], *large = &units[128];
+	UCB *a = (UCB *)disk, *b = (UCB *)large;
+	uint32_t first, other;
+	uint8_t *media;
+	unsigned i;
+
+	set_volume(disk, IO$_PACKACK);
+	set_volume(large, IO$_PACKACK);
+	first = disk->generation;
+	other = large->generation;
+	prepare(disk, IO$_READLBLK, 512, 0);
+	disk_expect(0, 0, false, 0, 1, DISK_ABORTED);
+	issue();
+	service();
+	verify(SS$_ABORT, 0, 0, 1);
+	CHECK(a->ucb$v_valid && disk->generation == first);
+	hot_read(disk, false);
+	puts("PASS  host command abort completes once without a reset or user copy");
+
+	/* Exercise the production poll loop with the caller's UCB. Neither
+	 * the interrupt nor a poll expiry can consume the reset reply. */
+	for (i = 0; i < 2; i++) {
+		prepare(disk, IO$_READLBLK, 512, 0);
+		disk_expect(0, 0, false, 0, 1, i ? DISK_TIMEOUT_WAIT : DISK_CANCEL_WAIT);
+		disk_expect_reset(0, 0, DISK_OK);
+		issue();
+		service();
+		CHECK(!!a->ucb$v_cancel == !i);
+		a->ucb$v_cancel = 0;
+		verify(i ? SS$_TIMEOUT : SS$_CANCEL, 0, 0, 2);
+		CHECK(!a->ucb$v_valid && b->ucb$v_valid && large->generation == other);
+		recover_volume(disk, 4096, 512);
+		hot_read(disk, false);
+	}
+	puts("PASS  in-flight cancel and poll timeout, reset drain and successful revalidation");
+	first = disk->generation;
+
+	/* One write and one reset. A queued write from the previous
+	 * generation cannot execute even after PACKACK succeeds. */
+	hot_hold(disk);
+	prepare(disk, IO$_WRITELBLK, 512, 0);
+	disk_expect(0, 0, true, 0, 1, DISK_CMD_TIMEOUT);
+	disk_expect_reset(0, 0, DISK_OK);
+	issue();
+	service();
+	disk_done(2);
+	CHECK(q.completions == 1 && q.copies == 1 && q.status == SS$_TIMEOUT && !q.count);
+	CHECK(disk->generation != first && b->ucb$v_valid && large->generation == other);
+	read_ok(large, IO$_READLBLK, 512, 0, 0, 0, 1, 1);
+	recover_volume(disk, 4096, 512);
+	hot_stale();
+	puts("PASS  write timeout, one LUN reset, neighbor isolation and stale write rejection");
+
+	first = disk->generation;
+	prepare(large, IO$_READLBLK, 4096, 0);
+	disk_expect(1, 63, false, 0, 1, DISK_ABORT_FAILED);
+	disk_expect_reset(1, 63, DISK_UNSUPPORTED);
+	issue();
+	service();
+	verify(SS$_ABORT, 0, 0, 2);
+	CHECK(large->generation != other && a->ucb$v_valid && disk->generation == first);
+	recover_volume(large, 0x30000000, 4096);
+	read_ok(large, IO$_READLBLK, 512, 0, 0, 0, 1, 1);
+	puts("PASS  failed abort and rejected reset on target one, LUN 63, followed by PACKACK");
+
+	/* The leading 3584 bytes of the acknowledged sector range were
+	 * preserved, not supplied by the user. Do not submit the tail. */
+	other = large->generation;
+	media = disk_image(0, 33 * 4096);
+	memset(media, 0, 33 * 4096);
+	prepare(large, IO$_WRITELBLK, HV_MAX_IO, 7);
+	disk_expect(1, 63, false, 0, 1, DISK_OK);
+	disk_expect(1, 63, false, 32, 1, DISK_OK);
+	disk_expect(1, 63, true, 0, 32, DISK_CANCEL_AFTER);
+	issue();
+	service();
+	CHECK(b->ucb$v_cancel && b->ucb$v_valid && large->generation == other);
+	b->ucb$v_cancel = 0;
+	disk_done(3);
+	CHECK(q.completions == 1 && q.copies == 1 && q.status == SS$_CANCEL);
+	CHECK(q.count == HV_MAX_IO - 3584);
+	for (i = 0; i < 33 * 4096; i++)
+		CHECK(media[i] == (i >= 3584 && i < HV_MAX_IO ? 0xcc : 0));
+	disk_image(0, 0);
+	puts("PASS  cancellation between split writes preserves only the confirmed byte count");
 }
 
 static void

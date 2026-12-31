@@ -58,6 +58,7 @@ static unsigned allocations, starts, stops, frees;
 void test_vmbus_children(void);
 void test_qio(struct hv_unit *, unsigned *, bool);
 void test_flush_loss(struct hv_unit *);
+void test_recovery(struct hv_unit *);
 void test_sense_loss(struct hv_unit *);
 void child_test_start(struct vmbus_transport *, unsigned, bool);
 void child_test_stop(struct vmbus_transport *);
@@ -493,7 +494,8 @@ main(void)
 {
 	bool cache_loss = getenv("HV_TEST_CACHE_LOSS") != NULL;
 	bool sense_loss = getenv("HV_TEST_SENSE_LOSS") != NULL;
-	bool discover = cache_loss || sense_loss || getenv("HV_TEST_DISCOVER") != NULL;
+	bool recovery = getenv("HV_TEST_RECOVERY") != NULL;
+	bool discover = recovery || cache_loss || sense_loss || getenv("HV_TEST_DISCOVER") != NULL;
 	VEC *vec = (VEC *)&crb.crb$l_intd[0];
 	int status;
 	unsigned n;
@@ -671,6 +673,11 @@ main(void)
 		CHECK(!pending && !((UCB *)&slots[1])->ucb$v_online &&
 		    !((UCB *)&slots[2])->ucb$v_online);
 		puts("PASS  stale REPORT LUNS completion stops discovery and retains DMA");
+		return (EXIT_SUCCESS);
+	}
+	if (recovery) {
+		test_recovery(slots);
+		CHECK(!pending);
 		return (EXIT_SUCCESS);
 	}
 	if (sense_loss) {

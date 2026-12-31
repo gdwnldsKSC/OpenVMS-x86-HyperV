@@ -51,6 +51,7 @@ vms_children_attach(struct vms_children *children, struct vmbus_transport *t)
 	chan->ch_vcpuid = 0;
 	stor->hs_chan = chan;
 	stor->hs_wait = vmbus_transport_wait;
+	stor->hs_wait_io = vmbus_transport_wait_io;
 	stor->hs_wait_arg = chan;
 	error = hv_storvsc_connect_vsp(stor, &br);
 	if (error)
