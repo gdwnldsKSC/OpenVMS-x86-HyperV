@@ -59,7 +59,8 @@ static unsigned allocations, starts, stops, frees;
 void test_vmbus_children(void);
 void test_qio(struct hv_unit *, unsigned *, bool);
 #ifdef HV_BOOT_DIAG
-static unsigned probe_reads;
+static unsigned probe_reads, mappings, probes;
+static bool preflight, fail_dma, fail_map;
 void test_diag_qio(struct hv_unit *);
 #endif
 void test_flush_loss(struct hv_unit *);
@@ -97,17 +98,23 @@ HV_VMBUS_RDMSR(uint32_t reg)
 {
 #ifdef HV_BOOT_DIAG
 	CHECK(hyperv);
+	if (preflight && reg >= MSR_HV_SINT0 && reg < MSR_HV_SINT0 + 16) {
+		probe_reads++;
+		return (MSR_HV_SINT_MASKED);
+	}
 	switch (reg) {
 	case MSR_HV_SINT0 + VMBUS_SINT_MESSAGE:
 		probe_reads++;
 		return (MSR_HV_SINT_MASKED);
 	case 0x40000000:	/* Guest OS ID */
 	case MSR_HV_HYPERCALL:
-	case MSR_HV_SCONTROL:
 	case MSR_HV_SIMP:
 	case MSR_HV_SIEFP:
 		probe_reads++;
 		return (0);
+	case MSR_HV_SCONTROL:
+		probe_reads++;
+		return (preflight ? MSR_HV_SCTRL_ENABLE : 0);
 	}
 #endif
 	CHECK(hyperv && reg == MSR_HV_VP_INDEX);
@@ -159,10 +166,43 @@ int
 vmbus_dma_alloc(struct vmbus_transport *t)
 {
 	CHECK(t->msg.vaddr == NULL && allocations == frees && !vp);
+#ifdef HV_BOOT_DIAG
+	if (fail_dma)
+		return (ENOMEM);
+#endif
 	t->msg.vaddr = t;
 	allocations++;
 	return (0);
 }
+
+#ifdef HV_BOOT_DIAG
+uint64_t
+vms_hypercall_address(void)
+{
+	CHECK(preflight && allocations == frees + 1);
+	return (0x2000);
+}
+
+int
+vms_hypercall_gpa(uint64_t va, uint64_t *gpa)
+{
+	CHECK(preflight && va == 0x2000);
+	mappings++;
+	if (fail_map)
+		return (EIO);
+	*gpa = 0x4000;
+	return (0);
+}
+
+int
+vmbus_synic_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
+{
+	CHECK(preflight && va == 0x2000 && gpa == 0x4000);
+	CHECK(t->msg.vaddr == t && !t->owner && !t->hypercall && !t->intr);
+	probes++;
+	return (EBUSY);	/* SCONTROL enabled on entry. */
+}
+#endif
 
 int
 vmbus_dma_free(struct vmbus_transport *t)
@@ -733,6 +773,74 @@ main(void)
 #define UNIT() (driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1)
 	CHECK(!UNIT());
 #ifdef HV_BOOT_DIAG
+	/* HVD3 had a disabled I/O APIC route and no BAE back-pointer.
+	 * Exercise NOVECTOR separately from the private ISR simulations. */
+	preflight = getenv("HV_TEST_PREFLIGHT") != NULL;
+	if (preflight) {
+		static CRB foreign;
+		unsigned before;
+
+		bae->busarray$l_gsin = 5;
+		bae->busarray$ps_ioapic = (void *)&adapter;
+		bae->busarray$l_ivec = 0xde;
+		bae->busarray$l_scb_offset = 0x15e0;
+		idb.idb$l_vector = 0;
+		bae->busarray$ps_crb = &foreign;
+		CHECK(!CTRL());
+		bae->busarray$ps_crb = NULL;
+		bae->busarray$v_int_enabled = 1;
+		CHECK(!CTRL());
+		bae->busarray$v_int_enabled = 0;
+		bae->busarray$v_msi = 1;
+		CHECK(!CTRL());
+		bae->busarray$v_msi = 0;
+		idb.idb$v_shared_int = 1;
+		CHECK(!CTRL());
+		idb.idb$v_shared_int = 0;
+		idb.idb$l_vector = 0x15d0;
+		CHECK(!CTRL());
+		idb.idb$l_vector = 0;
+		CHECK(CTRL() && CTRL() && !bae->busarray$ps_crb && !queued);
+		bae->busarray$ps_crb = &foreign;
+		CHECK(!CTRL() && !UNIT() && !queued);
+		bae->busarray$ps_crb = NULL;
+		unit.ucb$w_unit = 1;
+		CHECK(!UNIT());
+		unit.ucb$w_unit = 0;
+		CHECK(UNIT() && UNIT() && queued == 1);
+		bae->busarray$ps_crb = &foreign;
+		run_fork();
+		CHECK(!allocations);
+		bae->busarray$ps_crb = NULL;
+		CHECK(UNIT());
+		vp = 1;
+		run_fork();
+		CHECK(!allocations);
+		vp = 0;
+		fail_dma = true;
+		CHECK(UNIT());
+		run_fork();
+		CHECK(!allocations && !mappings && !frees);
+		fail_dma = false;
+		fail_map = true;
+		CHECK(UNIT());
+		run_fork();
+		CHECK(allocations == 1 && mappings == 1 && frees == 1 && !probes);
+		fail_map = false;
+		CHECK(UNIT());
+		bae->busarray$ps_crb = &crb;
+		idb.idb$l_vector = 0x15e0;
+		before = probe_reads;
+		run_fork();
+		CHECK(probe_reads == before + 22 && mappings == 2 && probes == 1);
+		CHECK(allocations == 2 && frees == 2 && !starts && !requests);
+		CHECK(UNIT() && !pending && !unit.ucb$v_online && !hv_qio_ready());
+		CHECK(!idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd && !vec->vec$ps_isr_code);
+		CHECK(bae->busarray$ps_crb == &crb && !bae->busarray$v_int_enabled);
+		CHECK(bae->busarray$l_ivec == 0xde && bae->busarray$l_scb_offset == 0x15e0);
+		puts("PASS  NOVECTOR preflight, deferred CRB, VP guard and mapping cleanup");
+		return (EXIT_SUCCESS);
+	}
 	/* The embedded handler can assign a physical route even before the
 	 * bus entry names its CRB. Neither fact confers vector ownership. */
 	{

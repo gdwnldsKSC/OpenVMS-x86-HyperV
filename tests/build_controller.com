@@ -68,7 +68,12 @@ $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_discover 1
 $ run [.tests.controller]controller_test.exe
-$ if p1 .eqs. "DIAG" then exit 1
+$ if p1 .eqs. "DIAG"
+$ then
+$   define/user hv_test_preflight 1
+$   run [.tests.controller]controller_test.exe
+$   exit 1
+$ endif
 $ define/user hv_test_cache_loss 1
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_sense_loss 1

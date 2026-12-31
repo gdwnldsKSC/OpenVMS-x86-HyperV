@@ -36,6 +36,13 @@ extern uint64_t HV_VMBUS_RDMSR(uint32_t);
 #define RECONNECT_ATTEMPTS 3
 
 struct hv_controller {
+#ifdef HV_BOOT_DIAG
+	/* This binding has no ISR, no disk units and no transport owner. */
+	BUSARRAYENTRY *probe_bae;
+	CRB *probe_crb;
+	IDB *probe_idb;
+	bool probed;
+#endif
 	struct vms_vector vector;
 	struct vms_irq irq;
 	struct vmbus_platform platform;
@@ -98,6 +105,12 @@ trace_host(void)
 	    HV_VMBUS_RDMSR(MSR_HV_SIMP) & MSR_HV_SIMP_ENABLE,
 	    HV_VMBUS_RDMSR(MSR_HV_SIEFP) & MSR_HV_SIEFP_ENABLE);
 }
+
+static unsigned
+crb_link(BUSARRAYENTRY *bae, CRB *crb)
+{
+	return (bae->busarray$ps_crb == NULL ? 0 : (bae->busarray$ps_crb == crb ? 1 : 2));
+}
 #endif
 
 static BUSARRAYENTRY *
@@ -138,16 +151,100 @@ controller_entry(IDB *idb, CRB *crb, bool report)
 		/* The back-pointer may not yet be published. Never follow it or
 		 * adopt a physical route just because the hardware ID matched. */
 		HV_TRACE(ENTRY, !bae->busarray$v_invalid_bae, bae->busarray$q_hw_id == MSFT1000_ID,
-		    bae->busarray$ps_crb == NULL ? 0 : (bae->busarray$ps_crb == crb ? 1 : 2));
+		    crb_link(bae, crb));
 		HV_TRACE(ROUTE, node, bae->busarray$l_ivec, bae->busarray$l_scb_offset);
 		HV_TRACE(WIRING, bae->busarray$l_gsin, bae->busarray$ps_ioapic != NULL,
 		    bae->busarray$v_msi || bae->busarray$v_msix);
 		HV_TRACE(IRQ, bae->busarray$v_int_enabled, idb->idb$v_shared_int, idb->idb$l_vector);
 	}
-	if (bae->busarray$ps_crb != crb || !match(bae))
+	if (!match(bae))
 		return (NULL);
 	return (bae);
 }
+
+#ifdef HV_BOOT_DIAG
+/* HVD4 requests NOVECTOR. An XBUS resource can still describe a physical
+ * line. Never put that vector in the interrupt or SynIC setup path.
+ * A missing backlink is tolerable only for this passive observation. */
+static bool
+probe_route(BUSARRAYENTRY *bae, IDB *idb, CRB *crb)
+{
+	return (bae->busarray$l_gsin != 0 && bae->busarray$ps_ioapic != NULL &&
+	    !bae->busarray$v_msi && !bae->busarray$v_msix &&
+	    !bae->busarray$v_int_enabled && !crb->crb$v_shared_queue &&
+	    !idb->idb$v_shared_int && !idb->idb$v_distributed_int && !idb->idb$v_vle &&
+	    (!idb->idb$l_vector || idb->idb$l_vector == bae->busarray$l_scb_offset) &&
+	    crb_link(bae, crb) != 2);
+}
+
+static bool
+probe_valid(struct hv_controller *sc, IDB *idb, UCB *unit, unsigned stage)
+{
+	CRB *crb = sc->probe_crb;
+	BUSARRAYENTRY *bae = NULL;
+	bool valid;
+
+	if (unit != NULL && unit->ucb$w_unit == 0 && !unit->ucb$v_online &&
+	    !unit->ucb$v_power && !unit->ucb$v_tim && unit->ucb$l_ddb == sc->ddb &&
+	    unit->ucb$l_crb == crb && idb == sc->probe_idb &&
+	    (sc->unit == NULL || sc->unit == unit))
+		bae = controller_entry(idb, crb, false);
+	valid = bae != NULL && bae == sc->probe_bae && probe_route(bae, idb, crb);
+	HV_TRACE(PREFLIGHT, stage, bae != NULL ? crb_link(bae, crb) : 3, valid);
+	return (valid);
+}
+
+/* A single VP 0 fork exercises the actual driver mappings. Do not write
+ * an MSR, post a message or make a unit available. Report SynIC policy
+ * separately so an already enabled SCONTROL cannot hide a mapping error. */
+void
+hv_preflight(int64 fr3, int64 fr4, FKB *fork)
+{
+	struct hv_controller *sc = &hv_controller;
+	struct vmbus_transport *t = &sc->transport;
+	unsigned vp, n, unmasked = 0, polling = 0, configured = 0;
+	uint64_t va, gpa = 0, sint;
+	int error, release = 0, probe = 0;
+
+	if (fork != &sc->fork || sc->probe_bae == NULL || !atomic_load_acq_32(&sc->busy))
+		return;
+	if (!probe_valid(sc, sc->probe_idb, sc->unit, 3))
+		goto out;
+	vp = HV_VMBUS_RDMSR(MSR_HV_VP_INDEX);
+	HV_TRACE(WORK, 1, vp, 0);
+	if (vp != 0)
+		goto out;
+	trace_host();
+	for (n = 0; n < 16; ++n) {
+		sint = HV_VMBUS_RDMSR(MSR_HV_SINT0 + n);
+		if (!(sint & MSR_HV_SINT_MASKED))
+			unmasked |= 1U << n;
+		if (sint & MSR_HV_SINT_POLLING)
+			polling |= 1U << n;
+		if (sint & (MSR_HV_SINT_VECTOR_MASK | MSR_HV_SINT_AUTOEOI))
+			configured |= 1U << n;
+	}
+	HV_TRACE(SOURCES, unmasked, polling, configured);
+	error = vmbus_dma_alloc(t);
+	HV_TRACE(DMA, error, 0, 0);
+	if (!error) {
+		va = vms_hypercall_address();
+		error = vms_hypercall_gpa(va, &gpa);
+		HV_TRACE(MAPPING, error, !error && !((va | gpa) & VMBUS_PAGE_MASK), 0);
+		if (!error) {
+			probe = vmbus_synic_probe(t, va, gpa);
+			if (probe != EBUSY)
+				error = probe;
+		}
+		release = vmbus_dma_free(t);
+	}
+	HV_TRACE(PROBED, error, probe, release);
+	/* Never reuse a transport whose cleanup failed. */
+	sc->probed = !error || release != 0;
+out:
+	atomic_store_rel_32(&sc->busy, 0);
+}
+#endif
 
 static bool
 connected(struct hv_controller *sc, IDB *idb, DDB *ddb, CRB *crb)
@@ -323,14 +420,31 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 	bool imported;
 	int error;
 
-	if (sc->ddb != NULL)
+	if (sc->ddb != NULL) {
+#ifdef HV_BOOT_DIAG
+		if (sc->probe_bae != NULL)
+			return (sc->ddb == ddb && sc->probe_crb == crb && sc->probe_idb == idb &&
+			    controller_entry(idb, crb, false) == sc->probe_bae &&
+			    probe_route(sc->probe_bae, idb, crb) ? SS$_NORMAL : SS$_DEVOFFLINE);
+#endif
 		return (connected(sc, idb, ddb, crb) ? SS$_NORMAL : SS$_DEVOFFLINE);
+	}
 	HV_TRACE(START, idb != NULL, ddb != NULL, crb != NULL);
 #ifdef HV_BOOT_DIAG
 	trace_host();
 #endif
 	bae = controller_entry(idb, crb, true);
-	if (bae == NULL || ddb == NULL) {
+#ifdef HV_BOOT_DIAG
+	if (bae != NULL && ddb != NULL && v->bae == NULL && probe_route(bae, idb, crb)) {
+		sc->probe_bae = bae;
+		sc->probe_crb = crb;
+		sc->probe_idb = idb;
+		sc->ddb = ddb;
+		HV_TRACE(PREFLIGHT, 1, crb_link(bae, crb), 1);
+		return (SS$_NORMAL);
+	}
+#endif
+	if (bae == NULL || ddb == NULL || bae->busarray$ps_crb != crb) {
 		HV_TRACE(REJECT, ENXIO, 0, 0);
 		return (SS$_NOSUCHDEV);
 	}
@@ -471,6 +585,27 @@ hv_unitinit(IDB *idb, UCB *unit)
 	struct hv_controller *sc = &hv_controller;
 	FKB *fork = &sc->fork;
 
+#ifdef HV_BOOT_DIAG
+	if (sc->probe_bae != NULL) {
+		if (!probe_valid(sc, idb, unit, 2))
+			return (SS$_DEVOFFLINE);
+		if (__ATOMIC_OR_LONG(&sc->busy, 1) != 0)
+			return (SS$_NORMAL);
+		mb();
+		if (sc->probed) {
+			atomic_store_rel_32(&sc->busy, 0);
+			return (SS$_NORMAL);
+		}
+		sc->unit = unit;
+		fork->fkb$w_size = sizeof(*fork);
+		fork->fkb$b_type = DYN$C_FRK;
+		fork->fkb$b_flck = SPL$C_IOLOCK8;
+		fork->fkb$l_fpc = hv_preflight;
+		mb();
+		queue_fork(0, 0, fork);
+		return (SS$_NORMAL);
+	}
+#endif
 	if (unit != NULL && unit->ucb$w_unit != 0) {
 		if (unit == sc->unit || !connected(sc, idb, unit->ucb$l_ddb,
 		    unit->ucb$l_crb))

@@ -15,6 +15,10 @@
 	X(ENTRY, "entry valid=%u hid_ok=%u crb_link=%u") \
 	X(WIRING, "wiring gsin=%u ioapic=%u msi=%u") \
 	X(IRQ, "interrupt enabled=%u shared=%u idb_scb=%x") \
+	X(PREFLIGHT, "preflight stage=%u crb_link=%u valid=%u") \
+	X(SOURCES, "SINT unmasked=%x polling=%x configured=%x") \
+	X(MAPPING, "mapping error=%u aligned=%u") \
+	X(PROBED, "preflight result=%u synic_probe=%u release=%u") \
 	X(HOST, "host hyperv=%u vp=%u sint_masked=%u") \
 	X(SYNIC, "synic enabled=%u message_page=%u event_page=%u") \
 	X(REJECT, "controller match=0 errno=%u vector_checked=%u installed=%u") \
