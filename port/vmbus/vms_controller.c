@@ -163,18 +163,26 @@ controller_entry(IDB *idb, CRB *crb, bool report)
 }
 
 #ifdef HV_BOOT_DIAG
-/* HVD4 requests NOVECTOR. An XBUS resource can still describe a physical
+/* The DVD requests NOVECTOR. An XBUS resource can still describe a physical
  * line. Never put that vector in the interrupt or SynIC setup path.
  * A missing backlink is tolerable only for this passive observation. */
 static bool
 probe_route(BUSARRAYENTRY *bae, IDB *idb, CRB *crb)
 {
-	return (bae->busarray$l_gsin != 0 && bae->busarray$ps_ioapic != NULL &&
+	uint32_t offset = (uint32_t)idb->idb$l_vector;
+	bool offset_ok, eligible;
+
+	/* E9.2-4 reports all ones for NOVECTOR while the BAE retains its
+	 * physical SCB offset. Never use the sentinel as an interrupt route. */
+	offset_ok = offset == UINT32_MAX || offset == 0 || offset == bae->busarray$l_scb_offset;
+	eligible = bae->busarray$l_gsin != 0 && bae->busarray$ps_ioapic != NULL &&
 	    !bae->busarray$v_msi && !bae->busarray$v_msix &&
 	    !bae->busarray$v_int_enabled && !crb->crb$v_shared_queue &&
 	    !idb->idb$v_shared_int && !idb->idb$v_distributed_int && !idb->idb$v_vle &&
-	    (!idb->idb$l_vector || idb->idb$l_vector == bae->busarray$l_scb_offset) &&
-	    crb_link(bae, crb) != 2);
+	    offset_ok && crb_link(bae, crb) != 2;
+	HV_TRACE(MODE, crb->crb$v_shared_queue, idb->idb$v_distributed_int, idb->idb$v_vle);
+	HV_TRACE(NOVECTOR, offset == UINT32_MAX, offset_ok, eligible);
+	return (eligible);
 }
 
 static bool
@@ -191,6 +199,13 @@ probe_valid(struct hv_controller *sc, IDB *idb, UCB *unit, unsigned stage)
 		bae = controller_entry(idb, crb, false);
 	valid = bae != NULL && bae == sc->probe_bae && probe_route(bae, idb, crb);
 	HV_TRACE(PREFLIGHT, stage, bae != NULL ? crb_link(bae, crb) : 3, valid);
+	if (!valid) {
+		HV_TRACE(UCHECK, unit != NULL, sc->unit == NULL || sc->unit == unit, idb == sc->probe_idb);
+		if (unit != NULL) {
+			HV_TRACE(USTATE, unit->ucb$w_unit, unit->ucb$v_online, unit->ucb$v_power);
+			HV_TRACE(ULINK, unit->ucb$v_tim, unit->ucb$l_ddb == sc->ddb, unit->ucb$l_crb == crb);
+		}
+	}
 	return (valid);
 }
 

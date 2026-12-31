@@ -42,12 +42,18 @@ def test(source, driver, output, embedded=False):
     rejected(dvd.validate_driver, image.replace(version+b" READ ONLY", b" " * 14))
     other = b"HVD3" if version == b"HVD1" else b"HVD1"
     rejected(dvd.validate_driver, image.replace(version+b" XBUS", other+b" XBUS"))
-    if version in (b"HVD3", b"HVD4"):
+    if version != b"HVD1":
         rejected(dvd.validate_driver, image.replace(version+b" entry valid=", b" " * 17))
-    if version == b"HVD4":
+    if version in (b"HVD4", b"HVD5"):
         for mark in (b" preflight stage=", b" mapping error=", b" preflight result="):
             rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
         rejected(dvd.validate_driver, image.replace(version, b"HVD3"))
+    if version == b"HVD5":
+        for mark in (b" NOVECTOR sentinel=", b" route shared_queue=", b" unit present="):
+            rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
+        rejected(dvd.validate_driver, image.replace(version, b"HVD4"))
+    if version == b"HVD4":
+        rejected(dvd.validate_driver, image.replace(version, b"HVD5"))
     rejected(dvd.plan, bytes(512), image)
     print("PASS  output protection, wrong kit, truncated image and missing diagnostic marker")
 
@@ -59,7 +65,7 @@ def test(source, driver, output, embedded=False):
         lines = records(new, *cfg)
         dvd.require(lines[:-8] == records(old, *cfg) and
                     sum(dvd.NAME in row for row in lines) == 1, "Bad configuration merge")
-        expected = ([b"units = 1", b"flags = NOVECTOR"] if version == b"HVD4" else
+        expected = ([b"units = 1", b"flags = NOVECTOR"] if version in (b"HVD4", b"HVD5") else
                     [b"units = 129", b"num_vectors = 1"])
         dvd.require([s.strip() for s in lines[-8:]] == [
             b'device = "Hyper-V VMBus controller"', b"name = HV", b"driver = SYS$HVDRIVER.EXE",
@@ -67,7 +73,7 @@ def test(source, driver, output, embedded=False):
         ], "Wrong controller configuration for this driver")
         lines = records(new, *startup)
         banner = dvd.EMBEDDED_BANNER if embedded else dvd.BANNER
-        if version in (b"HVD3", b"HVD4"):
+        if version != b"HVD1":
             dvd.require(embedded, "Controller probe must reach the embedded handler")
             banner = dvd.BANNER.replace(b"HVD1", version)
             rejected(dvd.plan, old, image)
@@ -109,5 +115,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "driver", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--embedded", action="store_true", help="Check an HVD2, HVD3 or HVD4 image")
+    parser.add_argument("--embedded", action="store_true", help="Check an HVD2 through HVD5 image")
     test(**vars(parser.parse_args()))

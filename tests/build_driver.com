@@ -139,7 +139,7 @@ $ if .not. (isolated .and. allocator .and. fork) then goto bad
 $! SYS$DOINIT may itself reference EXE$KPRINTF in an ordinary image.
 $ if diag .and. .not. printer then goto bad
 $ close mapfile
-$ if diag then write sys$output "PASS  HVD4 diagnostic console, resident preflight and trace data"
+$ if diag then write sys$output "PASS  HVD5 diagnostic console, resident preflight and trace data"
 $ write sys$output "PASS  resident controller tables, callbacks, fork and transport"
 $ write sys$output "PASS  dedicated 8 KiB resident hypercall page"
 $ exit 1

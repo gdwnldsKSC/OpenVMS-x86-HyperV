@@ -773,8 +773,8 @@ main(void)
 #define UNIT() (driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1)
 	CHECK(!UNIT());
 #ifdef HV_BOOT_DIAG
-	/* HVD3 had a disabled I/O APIC route and no BAE back-pointer.
-	 * Exercise NOVECTOR separately from the private ISR simulations. */
+	/* HVD4 retained the physical BAE assignment but supplied an all-ones
+	 * IDB vector and an empty CRB link. Exercise those values together. */
 	preflight = getenv("HV_TEST_PREFLIGHT") != NULL;
 	if (preflight) {
 		static CRB foreign;
@@ -784,7 +784,7 @@ main(void)
 		bae->busarray$ps_ioapic = (void *)&adapter;
 		bae->busarray$l_ivec = 0xde;
 		bae->busarray$l_scb_offset = 0x15e0;
-		idb.idb$l_vector = 0;
+		idb.idb$l_vector = -1;
 		bae->busarray$ps_crb = &foreign;
 		CHECK(!CTRL());
 		bae->busarray$ps_crb = NULL;
@@ -797,17 +797,44 @@ main(void)
 		idb.idb$v_shared_int = 1;
 		CHECK(!CTRL());
 		idb.idb$v_shared_int = 0;
+		crb.crb$v_shared_queue = 1;
+		CHECK(!CTRL());
+		crb.crb$v_shared_queue = 0;
+		idb.idb$v_distributed_int = 1;
+		CHECK(!CTRL());
+		idb.idb$v_distributed_int = 0;
+		idb.idb$v_vle = 1;
+		CHECK(!CTRL());
+		idb.idb$v_vle = 0;
 		idb.idb$l_vector = 0x15d0;
 		CHECK(!CTRL());
-		idb.idb$l_vector = 0;
+		idb.idb$l_vector = -2;
+		CHECK(!CTRL());
+		idb.idb$l_vector = -1;
 		CHECK(CTRL() && CTRL() && !bae->busarray$ps_crb && !queued);
+		idb.idb$l_vector = 0;
+		CHECK(CTRL());
+		idb.idb$l_vector = 0x15e0;
+		CHECK(CTRL());
+		idb.idb$l_vector = -1;
 		bae->busarray$ps_crb = &foreign;
 		CHECK(!CTRL() && !UNIT() && !queued);
 		bae->busarray$ps_crb = NULL;
 		unit.ucb$w_unit = 1;
 		CHECK(!UNIT());
 		unit.ucb$w_unit = 0;
+		unit.ucb$v_online = 1;
+		CHECK(!UNIT() && !queued);
+		unit.ucb$v_online = 0;
+		unit.ucb$l_crb = &foreign;
+		CHECK(!UNIT() && !queued);
+		unit.ucb$l_crb = &crb;
 		CHECK(UNIT() && UNIT() && queued == 1);
+		idb.idb$l_vector = -2;
+		run_fork();
+		CHECK(!allocations);
+		idb.idb$l_vector = -1;
+		CHECK(UNIT());
 		bae->busarray$ps_crb = &foreign;
 		run_fork();
 		CHECK(!allocations);
@@ -829,7 +856,6 @@ main(void)
 		fail_map = false;
 		CHECK(UNIT());
 		bae->busarray$ps_crb = &crb;
-		idb.idb$l_vector = 0x15e0;
 		before = probe_reads;
 		run_fork();
 		CHECK(probe_reads == before + 22 && mappings == 2 && probes == 1);
@@ -837,8 +863,9 @@ main(void)
 		CHECK(UNIT() && !pending && !unit.ucb$v_online && !hv_qio_ready());
 		CHECK(!idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd && !vec->vec$ps_isr_code);
 		CHECK(bae->busarray$ps_crb == &crb && !bae->busarray$v_int_enabled);
+		CHECK((uint32_t)idb.idb$l_vector == UINT32_MAX);
 		CHECK(bae->busarray$l_ivec == 0xde && bae->busarray$l_scb_offset == 0x15e0);
-		puts("PASS  NOVECTOR preflight, deferred CRB, VP guard and mapping cleanup");
+		puts("PASS  NOVECTOR sentinel, deferred CRB, VP guard and mapping cleanup");
 		return (EXIT_SUCCESS);
 	}
 	/* The embedded handler can assign a physical route even before the

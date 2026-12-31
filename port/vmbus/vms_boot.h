@@ -15,7 +15,12 @@
 	X(ENTRY, "entry valid=%u hid_ok=%u crb_link=%u") \
 	X(WIRING, "wiring gsin=%u ioapic=%u msi=%u") \
 	X(IRQ, "interrupt enabled=%u shared=%u idb_scb=%x") \
+	X(MODE, "route shared_queue=%u distributed=%u vle=%u") \
+	X(NOVECTOR, "NOVECTOR sentinel=%u offset_ok=%u eligible=%u") \
 	X(PREFLIGHT, "preflight stage=%u crb_link=%u valid=%u") \
+	X(UCHECK, "unit present=%u same=%u idb_ok=%u") \
+	X(USTATE, "unit number=%u online=%u power=%u") \
+	X(ULINK, "unit tim=%u ddb_ok=%u crb_ok=%u") \
 	X(SOURCES, "SINT unmasked=%x polling=%x configured=%x") \
 	X(MAPPING, "mapping error=%u aligned=%u") \
 	X(PROBED, "preflight result=%u synic_probe=%u release=%u") \
