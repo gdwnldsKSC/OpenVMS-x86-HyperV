@@ -143,16 +143,14 @@ vmbus_synic_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
 }
 
 #ifdef HV_BOOT_CONTACT
-/* An already enabled SynIC can deliver messages to a masked slot. EOM
- * polls the queues without assigning a vector. This is message-only:
- * channel event delivery requires a separate interrupt arrangement. */
+/* No channel events. Only post while SINT2 still has the verified mode. */
 static uint64_t
 masked_post(void *arg, uint64_t code, uint64_t input)
 {
 	struct hyperv_synic *ctx = arg;
 	uint64_t status = 5;	/* HV_STATUS_INVALID_PARAMETER */
 
-	if (code == HYPERCALL_POST_MESSAGE)
+	if (code == HYPERCALL_POST_MESSAGE && RDMSR(synic_msr[SINT]) == ctx->active[SINT])
 		status = hypercall_md(arg, code, input);
 	ctx->last_status = (uint16_t)status;
 	return (status);
@@ -203,9 +201,14 @@ vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 
 	ctx->saved[SIMP] = RDMSR(MSR_HV_SIMP);
 	ctx->saved[SIEFP] = RDMSR(MSR_HV_SIEFP);
+	ctx->saved[SINT] = RDMSR(synic_msr[SINT]);
 	if ((ctx->saved[SIMP] & MSR_HV_SIMP_ENABLE) ||
-	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_ENABLE))
+	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_ENABLE) ||
+	    !(ctx->saved[SINT] & MSR_HV_SINT_MASKED) ||
+	    (ctx->saved[SINT] & (MSR_HV_SINT_VECTOR_MASK | MSR_HV_SINT_AUTOEOI |
+	    MSR_HV_SINT_POLLING)))
 		return (EBUSY);
+	ctx->active[SINT] = ctx->saved[SINT];
 	ctx->active[SIMP] = t->msg.paddr | MSR_HV_SIMP_ENABLE |
 	    (ctx->saved[SIMP] & MSR_HV_SIMP_RSVD_MASK);
 	ctx->active[SIEFP] = t->event.paddr | MSR_HV_SIEFP_ENABLE |
@@ -218,8 +221,8 @@ vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 	t->hypercall = masked_post;
 	t->eom = t->poll = vmbus_eom;
 
-	/* Only the first two entries belong to this test. Record the write
-	 * before readback so teardown can retain any unconfirmed mapping. */
+	/* Record each write before readback so teardown retains uncertain
+	 * mappings. SCONTROL belongs to the guest and is never changed. */
 	mb();
 	for (i = SIMP; i <= SIEFP; ++i) {
 		if (RDMSR(synic_msr[i]) != ctx->saved[i])
@@ -228,6 +231,27 @@ vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 		WRMSR(synic_msr[i], ctx->active[i]);
 		if (RDMSR(synic_msr[i]) != ctx->active[i])
 			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
+	}
+	if (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 3) & HV_SINT_POLL_AVAILABLE) {
+		uint64_t staged, active, value;
+
+		/* Verify Polling while still masked. 0x20 is a valid vector field
+		 * for polling only. Never use the XBUS IRQ or an AutoEOI vector.
+		 * Clear Masked only with Polling set in the same register write. */
+		if (RDMSR(synic_msr[SINT]) != ctx->saved[SINT])
+			return (vmbus_synic_teardown(ctx) == 0 ? EBUSY : EISCONN);
+		staged = ctx->saved[SINT] | MSR_HV_SINT_POLLING | 0x20;
+		ctx->active[SINT] = staged;
+		ctx->installed = SINT + 1;
+		WRMSR(synic_msr[SINT], staged);
+		if (RDMSR(synic_msr[SINT]) != staged)
+			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
+		active = staged & ~MSR_HV_SINT_MASKED;
+		WRMSR(synic_msr[SINT], active);
+		value = RDMSR(synic_msr[SINT]);
+		if (value != active)
+			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
+		ctx->active[SINT] = active;
 	}
 	ctx->ready = true;
 	return (0);

@@ -8,9 +8,7 @@
 #include "vms_boot.h"
 
 #ifdef HV_BOOT_CONTACT
-extern uint64_t HV_VMBUS_RDMSR(uint32_t);
-
-/* One diagnostic exchange on the HVD5 NOVECTOR path. SINT2 stays masked.
+/* One diagnostic exchange on the NOVECTOR path without interrupt delivery.
  * Do not open channels or publish disk units, even if negotiation works. */
 int
 vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
@@ -39,8 +37,13 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 		error = EBUSY;
 	HV_TRACE(OVERLAY, error, p->hc.hc_id_owned, p->hc.hc_borrowed);
 	if (!error) {
+		uint64_t sint;
+
 		error = vmbus_masked_setup(&p->synic, t, va, gpa);
 		HV_TRACE(MASKED, error, p->synic.installed, 0);
+		sint = HV_VMBUS_RDMSR(MSR_HV_SINT0 + VMBUS_SINT_MESSAGE);
+		HV_TRACE(POLLING, !!(sint & MSR_HV_SINT_POLLING), !!(sint & MSR_HV_SINT_MASKED),
+		    !!(HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 3) & HV_SINT_POLL_AVAILABLE));
 	}
 	if (!error) {
 		error = vmbus_transport_connect(bus, t);

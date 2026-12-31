@@ -1,6 +1,6 @@
 $! SPDX-License-Identifier: BSD-2-Clause
 $! Copyright (c) 2026, gdwnldsKSC
-$! HVD6 protocol and register simulation. Never link the privileged backend.
+$! HVD7 protocol and register simulation. Never link the privileged backend.
 $ on warning then exit $status
 $ if f$search("[.tests]contact.dir") .eqs. "" then create/directory [.tests.contact]
 $ options = "/standard=relaxed/define=(VMBUS_USER_TEST,HV_BOOT_DIAG,HV_BOOT_CONTACT)" + -

@@ -32,6 +32,11 @@
  * messages on the owning VP after an interrupt or bounded poll.
  */
 #include "vmbus_intr.h"
+#ifdef HV_BOOT_CONTACT
+#include "hyperv_machdep.h"
+#include "vms_boot.h"
+#define REPLY_TICKS 250000ULL	/* 25 ms at 100 ns per tick */
+#endif
 
 #define VMBUS_CONNID_MESSAGE	1
 
@@ -76,6 +81,31 @@ vmbus_post(void *arg, const void *data, size_t dsize)
 	return (EAGAIN);
 }
 
+#ifdef HV_BOOT_CONTACT
+/* Preserve the reason for a failed receive before the connection code
+ * reduces ambiguous responses to EISCONN. Never consume a different SINT. */
+static void
+trace_reply(struct vmbus_transport *t, const struct vmbus_message *copy,
+    int error, unsigned polls, bool timed, uint64_t start)
+{
+	const volatile struct vmbus_message *page = t->msg.vaddr;
+	uint64_t elapsed = timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - start : 0;
+	unsigned i, slots = 0, inner = 0;
+
+	for (i = 0; i < 16; ++i)
+		if (page[i].msg_type != HYPERV_MSGTYPE_NONE)
+			slots |= 1U << i;
+	HV_TRACE(RECEIVE, t->unloading ? VMBUS_CHANMSG_TYPE_DISCONNECT_RESP :
+	    VMBUS_CHANMSG_TYPE_CONNECT_RESP, error, slots);
+	HV_TRACE(WAIT, polls, timed, elapsed / 10);
+	if (copy != NULL) {
+		if (!error)
+			inner = ((const struct vmbus_chanmsg_hdr *)copy->msg_data)->chm_type;
+		HV_TRACE(FRAME, copy->msg_type, copy->msg_dsize, inner);
+	}
+}
+#endif
+
 /* vmbus_msg_task, one message at a time. The host owns a slot again as
  * soon as msg_type is cleared. Check the live pending flag after mb(). */
 static int
@@ -84,11 +114,27 @@ vmbus_receive_message(void *arg, struct vmbus_message *copy)
 	struct vmbus_transport *t = arg;
 	volatile struct vmbus_message *msg = t->msg.vaddr;
 	unsigned left = t->polls;
+	int error = 0;
+#ifdef HV_BOOT_CONTACT
+	bool timed = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) != 0;
+	uint64_t start = timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
+#endif
 
 	msg += VMBUS_SINT_MESSAGE;
 	while (msg->msg_type == HYPERV_MSGTYPE_NONE) {
+#ifdef HV_BOOT_CONTACT
+		/* Check the clock in batches and keep the hard iteration limit
+		 * even if the reference clock stops advancing. */
+		if (!left || (timed && !((t->polls - left) & 31) &&
+		    HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - start >= REPLY_TICKS)) {
+			trace_reply(t, NULL, ETIMEDOUT, t->polls - left, timed, start);
+			return (ETIMEDOUT);
+		}
+		left--;
+#else
 		if (left-- == 0)
 			return (ETIMEDOUT);
+#endif
 		vmbus_intr_wait(t, VMBUS_INTR_MESSAGE);
 	}
 	if (t->intr != NULL)
@@ -104,8 +150,11 @@ vmbus_receive_message(void *arg, struct vmbus_message *copy)
 	if (copy->msg_type != HYPERV_MSGTYPE_CHANNEL ||
 	    copy->msg_dsize < sizeof(struct vmbus_chanmsg_hdr) ||
 	    copy->msg_dsize > VMBUS_MSG_DSIZE_MAX)
-		return (EIO);
-	return (0);
+		error = EIO;
+#ifdef HV_BOOT_CONTACT
+	trace_reply(t, copy, error, t->polls - left, timed, start);
+#endif
+	return (error);
 }
 
 /* The ring indices have already been published when this callback runs.
@@ -204,6 +253,11 @@ vmbus_connect(struct vmbus_transport *t, uint32_t version)
 	/* Once posted, only an explicit rejection permits version fallback. */
 	error = vmbus_receive_message(t, &msg);
 	resp = (const struct vmbus_chanmsg_connect_resp *)msg.msg_data;
+#ifdef HV_BOOT_CONTACT
+	if (!error && msg.msg_dsize >= sizeof(*resp) &&
+	    resp->chm_hdr.chm_type == VMBUS_CHANMSG_TYPE_CONNECT_RESP)
+		HV_TRACE(VERSION, version, msg.msg_dsize, resp->chm_done);
+#endif
 	if (error || msg.msg_dsize < sizeof(*resp) ||
 	    resp->chm_hdr.chm_type != VMBUS_CHANMSG_TYPE_CONNECT_RESP ||
 	    resp->chm_done > 1)

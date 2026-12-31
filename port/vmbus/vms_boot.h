@@ -10,7 +10,12 @@
 #define HV_CONTACT_EVENTS(X) \
 	X(GUARD, "contact guard=%u active_cpus=%u polls=%u") \
 	X(OVERLAY, "overlay error=%u id_owned=%u borrowed=%u") \
-	X(MASKED, "masked setup error=%u pages=%u") \
+	X(MASKED, "SynIC setup error=%u installed=%u") \
+	X(POLLING, "SINT2 polling=%u masked=%u advertised=%u") \
+	X(RECEIVE, "receive expect=%u error=%u slots=%x") \
+	X(WAIT, "wait polls=%u timed=%u elapsed_us=%u") \
+	X(FRAME, "frame outer=%x bytes=%u inner=%u") \
+	X(VERSION, "request version=%x reply_bytes=%u accepted=%u") \
 	X(POST, "post status=%x owner=%u") \
 	X(UNLOAD, "unload error=%u status=%x ack=%u") \
 	X(RESTORE, "restore error=%u retained=%u irqs=%u")

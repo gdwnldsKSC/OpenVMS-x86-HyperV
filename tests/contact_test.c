@@ -26,12 +26,35 @@ static struct vmbus_softc bus;
 static uint64_t regs[256], old[256];
 static unsigned writes, contacts, unloads, reply, eoms;
 static bool fail_post, lose_ack, fail_setup, fail_restore;
+static bool polling, timed, drop_connect;
+static unsigned sint_writes, ignore_sint, tick_step, bad_frame;
+static unsigned expected, rx_error, rx_slots, rx_polls, rx_us, inner, acks;
 volatile unsigned hv_boot_irqs;
 
 void
 hv_boot_trace(enum hv_event event, unsigned a, unsigned b, unsigned c)
 {
 	CHECK((unsigned)event < HV_EVT_COUNT);
+	if (event == HV_EVT_RECEIVE) {
+		expected = a;
+		if (a == 15) {
+			rx_error = b;
+			rx_slots = c;
+		} else {
+			CHECK(a == 17);
+			if (!b)
+				acks++;
+		}
+	}
+	if (event == HV_EVT_WAIT) {
+		CHECK(b == timed);
+		if (expected == 15) {
+			rx_polls = a;
+			rx_us = c;
+		}
+	}
+	if (event == HV_EVT_FRAME && expected == 15)
+		inner = c;
 }
 
 uint32_t
@@ -43,7 +66,10 @@ HV_VMBUS_CPUID(uint32_t leaf, uint32_t reg)
 	case 1: return (0x80000000U);
 	case 0x40000000: return (vendor[reg]);
 	case 0x40000001: return (0x31237648);
-	case 0x40000003: return (reg == 0 ? 0x64 : 0x30);
+	case 0x40000003:
+		if (reg == 0) return (timed ? 0x66 : 0x64);
+		if (reg == 3) return (polling ? 1U << 17 : 0);
+		return (0x30);
 	default: CHECK(0); return (0);
 	}
 }
@@ -52,6 +78,10 @@ uint64_t
 HV_VMBUS_RDMSR(uint32_t msr)
 {
 	CHECK((msr & 0xffffff00) == 0x40000000);
+	if (msr == 0x40000020) {
+		CHECK(timed);
+		return ((uint64_t)eoms * tick_step);
+	}
 	return (regs[msr & 255]);
 }
 
@@ -67,8 +97,21 @@ HV_VMBUS_WRMSR(uint32_t msr, uint64_t value)
 
 	CHECK((msr & 0xffffff00) == 0x40000000 && ++writes < 128);
 	msr &= 255;
-	/* No writes to any SINT or to the existing SCONTROL. Only EOM
-	 * makes a posted reply visible to the guest, including a late ACK. */
+	/* No SCONTROL or unrelated SINT writes. Polling must be verified
+	 * while masked before it becomes the sole delivery mode. */
+	if (msr == 0x92) {
+		CHECK(polling && (regs[0x83] & 1) && (regs[0x82] & 1));
+		if (value == 0x50020)
+			CHECK(regs[msr] == 0x10000);
+		else if (value == 0x40020)
+			CHECK(regs[msr] == 0x50020);
+		else
+			CHECK(value == 0x10000);
+		if (++sint_writes != ignore_sint)
+			regs[msr] = value;
+		return;
+	}
+	/* Only EOM makes a pending reply visible, including a late ACK. */
 	if (msr == 0x84) {
 		CHECK(!value && (regs[0x83] & 1) && (regs[0x82] & 1));
 		eoms++;
@@ -81,10 +124,15 @@ HV_VMBUS_WRMSR(uint32_t msr, uint64_t value)
 		slot->msg_dsize = reply == 15 ? 16 : 8;
 		slot->msg_data[8] = reply == 15;
 		slot->msg_type = HYPERV_MSGTYPE_CHANNEL;
+		if (reply == 15 && bad_frame == 1)
+			slot->msg_dsize = 3;
+		if (reply == 15 && bad_frame == 2)
+			slot->msg_data[0] = 4;
 		reply = 0;
 		return;
 	}
 	CHECK(msr == 0 || msr == 1 || msr == 0x83 || msr == 0x82);
+	CHECK(regs[0x92] == 0x10000);
 	if (msr == 0)
 		CHECK(!(regs[1] & 1) && (!value || value == HV_CONTACT_ID));
 	if (msr == 1)
@@ -101,6 +149,7 @@ HV_VMBUS_CALL(uint64_t entry, uint64_t code, uint64_t gpa)
 	struct vmbus_chanmsg_connect req;
 
 	CHECK(entry == ENTRY_VA && code == HYPERCALL_POST_MESSAGE && gpa == t.input.paddr);
+	CHECK(regs[0x92] == (polling ? 0x40020 : 0x10000));
 	CHECK(regs[0] == HV_CONTACT_ID && regs[1] == (ENTRY_GPA | 1));
 	CHECK(regs[0x83] == (t.msg.paddr | 3) && regs[0x82] == (t.event.paddr | 5));
 	CHECK(!reply && !t.intr && in->hc_connid == 1 && in->hc_msgtype == 1);
@@ -111,7 +160,8 @@ HV_VMBUS_CALL(uint64_t entry, uint64_t code, uint64_t gpa)
 		CHECK(req.chm_mnf1 == t.mnf1.paddr && req.chm_mnf2 == t.mnf2.paddr);
 		if (fail_post)
 			return (5);
-		reply = 15;
+		if (!drop_connect)
+			reply = 15;
 	} else {
 		CHECK(req.chm_hdr.chm_type == 16 && in->hc_dsize == 8);
 		CHECK(contacts == 1 && !unloads++);
@@ -127,6 +177,7 @@ restored(void)
 	CHECK(!platform.transport && !platform.synic.transport && !platform.hc.hc_addr);
 	CHECK(!bus.arg && !t.owner && !t.intr && !t.arg && !t.hypercall && !t.poll && !t.eom);
 	writes = contacts = unloads = eoms = 0;
+	sint_writes = ignore_sint = expected = rx_error = rx_slots = rx_polls = rx_us = inner = acks = 0;
 }
 
 int
@@ -171,8 +222,48 @@ main(void)
 	fail_post = false;
 	restored();
 	CHECK(!CONTACT(1) && contacts == 1 && unloads == 1 && eoms >= 2);
+	CHECK(!sint_writes && inner == 15 && acks == 1 && rx_polls == 1);
 	restored();
 	puts("PASS  masked CONNECT and UNLOAD via EOM, setup and post rollback");
+
+	polling = timed = true;
+	tick_step = 10000;
+	for (i = 1; i <= 2; ++i) {
+		ignore_sint = i;
+		CHECK(CONTACT(1) == EIO && !contacts);
+		restored();
+	}
+	CHECK(!CONTACT(1) && sint_writes == 3 && inner == 15 && acks == 1);
+	CHECK(rx_polls == 1 && rx_us == 1000 && !rx_error);
+	restored();
+	ignore_sint = 3;
+	CHECK(CONTACT(1) == EISCONN && !t.owner && platform.transport == &t);
+	CHECK(regs[0x92] == 0x40020 && (regs[0x83] & 1));
+	CHECK(!vmbus_platform_stop(&platform));
+	restored();
+	puts("PASS  SINT2 polling feature, verified transitions and restore retry");
+
+	bad_frame = 1;
+	CHECK(CONTACT(1) == EISCONN && rx_error == EIO && !inner && acks == 1);
+	restored();
+	bad_frame = 2;
+	CHECK(CONTACT(1) == EISCONN && !rx_error && inner == 4 && acks == 1);
+	restored();
+	bad_frame = 0;
+	drop_connect = true;
+	((struct vmbus_message *)t.msg.vaddr)[6].msg_type = 1;
+	t.polls = 96;
+	CHECK(CONTACT(1) == EISCONN && rx_error == ETIMEDOUT && acks == 1);
+	CHECK(rx_polls == 32 && rx_us == 32000 && rx_slots == (1U << 6));
+	CHECK(((struct vmbus_message *)t.msg.vaddr)[6].msg_type == 1);
+	((struct vmbus_message *)t.msg.vaddr)[6].msg_type = 0;
+	restored();
+	t.polls = 8;
+	tick_step = 0;
+	CHECK(CONTACT(1) == EISCONN && rx_error == ETIMEDOUT && rx_polls == 8 && !rx_us);
+	restored();
+	drop_connect = false;
+	puts("PASS  malformed and unexpected replies, slot isolation and bounded timeouts");
 
 	lose_ack = true;
 	CHECK(CONTACT(1) == EISCONN && t.owner == &bus && t.unloading && platform.transport == &t);

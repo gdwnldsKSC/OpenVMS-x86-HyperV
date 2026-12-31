@@ -55,6 +55,11 @@
 #define MSR_HV_SINT_RSVD1_MASK		0xff00ULL
 #define MSR_HV_SINT_MASKED		0x00010000ULL
 #define MSR_HV_SINT_POLLING		0x00040000ULL
+#ifdef HV_BOOT_CONTACT
+#define HV_SINT_POLL_AVAILABLE		(1U << 17)	/* Features EDX */
+#define HV_REF_COUNT_AVAILABLE		(1U << 1)	/* Features EAX */
+#define MSR_HV_TIME_REF_COUNT		0x40000020
+#endif
 #define MSR_HV_SINT_RSVD2_MASK		0xfffffffffffc0000ULL
 #define MSR_HV_SINT_RSVD_MASK		(MSR_HV_SINT_RSVD1_MASK |	\
 					 MSR_HV_SINT_RSVD2_MASK)
@@ -78,8 +83,10 @@ bool hyperv_identify(void);
 int vmbus_synic_probe(struct vmbus_transport *, uint64_t, uint64_t);
 
 #ifdef HV_BOOT_CONTACT
-/* Diagnostic contact and unload on VP 0. The caller owns the overlay
- * and serializes access. Keep all pages until teardown succeeds. */
+/* Diagnostic contact and unload on VP 0. Use SINT2 polling when offered,
+ * otherwise keep SINT2 masked. Never enable interrupt delivery. */
+uint32_t HV_VMBUS_CPUID(uint32_t, uint32_t);
+uint64_t HV_VMBUS_RDMSR(uint32_t);
 int vmbus_masked_probe(struct vmbus_transport *, uint64_t, uint64_t);
 int vmbus_masked_setup(struct hyperv_synic *, struct vmbus_transport *,
     uint64_t, uint64_t);

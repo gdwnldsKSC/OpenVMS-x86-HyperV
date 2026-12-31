@@ -28,7 +28,7 @@ extern int exe$kprintf(char *, ...);
 #pragma extern_model strict_refdef "EXEC$NONPAGED_DATA"
 volatile unsigned hv_boot_irqs;
 #ifdef HV_BOOT_CONTACT
-#define HV_FORMAT(name, text) "HVD6 " text "\n",
+#define HV_FORMAT(name, text) "HVD7 " text "\n",
 #else
 #define HV_FORMAT(name, text) "HVD5 " text "\n",
 #endif

@@ -234,7 +234,9 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 		goto out;
 	vp = HV_VMBUS_RDMSR(MSR_HV_VP_INDEX);
 #ifdef HV_BOOT_CONTACT
-	t->polls = CONTACT_POLLS;
+	/* Permit a longer asynchronous reply wait only with a time bound. */
+	t->polls = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) ?
+	    32768 : CONTACT_POLLS;
 #endif
 	HV_TRACE(WORK, 1, vp, t->polls);
 	if (vp != 0)

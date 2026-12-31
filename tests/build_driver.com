@@ -144,7 +144,7 @@ $! SYS$DOINIT may itself reference EXE$KPRINTF in an ordinary image.
 $ if diag .and. .not. printer then goto bad
 $ close mapfile
 $ if diag .and. (.not. contact) then write sys$output "PASS  HVD5 diagnostic console, resident preflight and trace data"
-$ if contact then write sys$output "PASS  HVD6 resident masked contact and cleanup routines"
+$ if contact then write sys$output "PASS  HVD7 resident polling, reply and cleanup routines"
 $ write sys$output "PASS  resident controller tables, callbacks, fork and transport"
 $ write sys$output "PASS  dedicated 8 KiB resident hypercall page"
 $ exit 1
