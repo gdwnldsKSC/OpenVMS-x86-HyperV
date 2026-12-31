@@ -10,18 +10,13 @@
 #include "channel_peer.h"
 #include "storvsc.h"
 
-enum response {
-	ACCEPT, TEST_SCSI, REJECT_BEGIN, REJECT_PROPERTIES, REJECT_END, BAD_OPERATION,
-	BAD_TYPE, BAD_LENGTH, TRUNCATED, STALE_ID, HIGH_ID, LOST_REPLY,
-	LOST_TEARDOWN, OPEN_FAILURE
-};
-
 struct storage_peer {
 	struct vmbus_rxbr rx;
 	struct vmbus_txbr tx;
 	struct vmbus_chan_br rings;
 	enum response response;
 	unsigned target, queries, accepted, next, calls;
+	unsigned limit;
 	uint64_t last_id;
 };
 
@@ -86,7 +81,7 @@ host_step(void *arg)
 		put(packet + 28, 0x05020000); /* target 5, path 2 */
 		put(packet + 32, 0x002a0003); /* port 42, three subchannels */
 		put(packet + 36, host->accepted >= 0x0501 ? 1 : 0);
-		put(packet + 40, 8 * 1024 * 1024);
+		put(packet + 40, host->limit ? host->limit : 8 * 1024 * 1024);
 		put(packet + 44, 0x76543210);
 		put(packet + 48, 0xfedcba98);
 		host->next = 8;

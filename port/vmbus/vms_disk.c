@@ -128,8 +128,10 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 	mb();
 	unit = slot->unit;
 	ucb = (UCB *)unit;
-	if (!atomic_load_acq_32(&set->enabled) ||
-	    !available(set, ucb, 1 + (slot - set->slot)) ||
+	/* Preserve a late UCB for the next inventory while offline. */
+	if (!atomic_load_acq_32(&set->enabled))
+		return;
+	if (!available(set, ucb, 1 + (slot - set->slot)) ||
 	    ucb->ucb$b_devclass != DC$_MISC) {
 		vmbus_clear_bits(&slot->state, UNIT_PRESENT);
 		return;
@@ -230,21 +232,26 @@ unready(const struct storvsc_result *r)
 	return (sense_is(r, 2, 0x3a, -1) || sense_is(r, 2, 0x04, -1) || attention(r));
 }
 
-/* Leave an invalidated primary and its DMA mapping resident. The
- * host might still be using it. Media changes invalidate only that LUN
- * because we cannot safely reuse the original capacity for new media. */
+/* Retire every volume once per outage. Keep the UCB, fork and DMA
+ * mappings resident. No queued IRP may follow a recovered address. */
 void
 hv_disk_shutdown(struct hv_disks *set)
 {
 	unsigned i;
 
+	if (!atomic_load_acq_32(&set->enabled))
+		return;
 	atomic_store_rel_32(&set->enabled, 0);
 	mb();
 	for (i = 0; i < HV_DISKS; i++) {
 		struct hv_slot *slot = &set->slot[i];
 
-		if (slot->unit && slot->unit->lun == &slot->lun)
+		vmbus_clear_bits(&slot->state, LUN_PRESENT);
+		slot->present = false;
+		if (slot->unit && slot->unit->lun == &slot->lun) {
 			offline((UCB *)slot->unit);
+			invalidate(slot->unit);
+		}
 	}
 }
 
@@ -608,11 +615,14 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 			error = hyperv_dma_alloc(&set->probe, VMBUS_PAGE_SIZE);
 			if (error)
 				return (error);
-			set->max_transfer = stor->hs_props.max_transfer_bytes;
-			if (set->max_transfer > HV_MAX_IO)
-				set->max_transfer = HV_MAX_IO;
-			set->max_transfer &= ~(VMS_BLOCK - 1);
 		}
+		/* QUERYPROPERTIES can return a different limit on reopen. */
+		set->max_transfer = stor->hs_props.max_transfer_bytes;
+		if (set->max_transfer > HV_MAX_IO)
+			set->max_transfer = HV_MAX_IO;
+		set->max_transfer &= ~(VMS_BLOCK - 1);
+		if (!set->max_transfer)
+			return (EINVAL);
 	}
 	error = hyperv_dma_io(dma, 0, INQUIRY_BYTES, &io);
 	if (error)
@@ -654,8 +664,9 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 		if (error)
 			return (error);
 		set->storage = stor;
-		atomic_store_rel_32(&set->enabled, 1);
 	}
+	/* All targets have now been probed, including after reconnect. */
+	atomic_store_rel_32(&set->enabled, 1);
 	while (set->commit < HV_DISKS && reconcile(set, &set->slot[set->commit]))
 		set->commit++;
 	return (0);

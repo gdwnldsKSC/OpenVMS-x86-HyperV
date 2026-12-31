@@ -32,6 +32,7 @@ extern uint64_t HV_VMBUS_RDMSR(uint32_t);
 /* XBUS packs the eight ACPI ID characters into a little-endian quadword. */
 #define MSFT1000_ID 0x303030315446534dULL
 #define CONTACT_POLLS 4096
+#define RECONNECT_ATTEMPTS 3
 
 struct hv_controller {
 	struct vms_vector vector;
@@ -47,6 +48,7 @@ struct hv_controller {
 	FKB fork, refresh;
 	volatile uint32_t armed, scheduled, retry;
 	bool refreshing;
+	unsigned attempts;	/* Reopens since the last complete inventory. */
 	volatile uint32_t busy;
 	int error;
 	bool ready;
@@ -109,14 +111,31 @@ connected(struct hv_controller *sc, IDB *idb, DDB *ddb, CRB *crb)
 	    vms_irq_installed(&sc->irq));
 }
 
+/* Recheck after queuing. Power or the unit association may have changed
+ * while this controller waited for its fork lock. */
+static bool
+unit_valid(struct hv_controller *sc, IDB *idb, UCB *unit)
+{
+	return (unit != NULL && unit->ucb$w_unit == 0 &&
+	    !unit->ucb$v_power && !unit->ucb$v_tim &&
+	    (sc->unit == NULL || sc->unit == unit) &&
+	    connected(sc, idb, unit->ucb$l_ddb, unit->ucb$l_crb));
+}
+
+static bool
+worker_ready(struct hv_controller *sc)
+{
+	return (sc->ready && unit_valid(sc, sc->irq.idb, sc->unit) &&
+	    HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) == 0);
+}
+
 /* The VMBus handler already claimed the channel event. At device IPL
  * signal the synchronous waiter and queue at most one local IOLOCK8 fork.
  * The ISR never reads the primary ring or touches a disk UCB. */
 static void
 schedule_rescan(struct hv_controller *sc)
 {
-	if (atomic_load_acq_32(&sc->armed) && atomic_load_acq_32(&sc->disks.enabled) &&
-	    !__ATOMIC_OR_LONG(&sc->scheduled, 1))
+	if (atomic_load_acq_32(&sc->armed) && !__ATOMIC_OR_LONG(&sc->scheduled, 1))
 		queue_fork(0, 0, &sc->refresh);
 }
 
@@ -127,7 +146,8 @@ hv_notify(void *arg)
 	struct vms_irq *irq = arg;
 
 	atomic_store_rel_32(&irq->wake, 1);
-	if (atomic_load_acq_32(&sc->platform.intr.pending) & VMBUS_INTR_CHANNEL)
+	if (atomic_load_acq_32(&sc->disks.enabled) &&
+	    (atomic_load_acq_32(&sc->platform.intr.pending) & VMBUS_INTR_CHANNEL))
 		schedule_rescan(sc);
 }
 
@@ -139,10 +159,12 @@ hv_rescan_needed(void)
 {
 	struct hv_controller *sc = &hv_controller;
 
-	if (!atomic_load_acq_32(&sc->armed) || !atomic_load_acq_32(&sc->disks.enabled))
+	if (!atomic_load_acq_32(&sc->armed))
 		return (false);
-	if (sc->refreshing || sc->children.storage.hs_rescan ||
-	    !vmbus_rxbr_empty(&sc->children.channel.ch_rxbr)) {
+	/* A failed QIO may have closed the channel and dropped the ring
+	 * pointers. Hand recovery to the same fork that owns rescans. */
+	if (!atomic_load_acq_32(&sc->disks.enabled) || sc->refreshing ||
+	    sc->children.storage.hs_rescan || !vmbus_rxbr_empty(&sc->children.channel.ch_rxbr)) {
 		schedule_rescan(sc);
 		return (true);
 	}
@@ -159,9 +181,7 @@ hv_rescan(int64 fr3, int64 fr4, FKB *fork)
 
 	if (fork != &sc->refresh || !atomic_load_acq_32(&sc->scheduled))
 		return;
-	if (!atomic_load_acq_32(&set->enabled))
-		goto done;
-	if (!hv_qio_ready()) {
+	if (!worker_ready(sc)) {
 		/* No ring access on the wrong VP or while power is changing.
 		 * Re-arm the next edge and permit a unit-init retry. */
 		atomic_store_rel_32(&sc->retry, 1);
@@ -170,6 +190,18 @@ hv_rescan(int64 fr3, int64 fr4, FKB *fork)
 	}
 	atomic_store_rel_32(&sc->retry, 0);
 	vmbus_clear_bits(&sc->platform.intr.pending, VMBUS_INTR_CHANNEL);
+	/* An armed controller with offline disks needs a new channel.
+	 * Count a failed rescan against the same budget as a failed OPEN.
+	 * Yield after negotiation before borrowing the data mapping. */
+	if (!atomic_load_acq_32(&set->enabled) && !sc->refreshing) {
+		sc->attempts++;
+		sc->error = vms_children_reconnect(&sc->children, &sc->transport);
+		if (sc->error)
+			goto failed;
+		set->next = set->commit = 0;
+		sc->refreshing = true;
+		goto again;
+	}
 	sc->error = hv_storvsc_poll(stor);
 	if (sc->error)
 		goto failed;
@@ -195,15 +227,29 @@ again:
 	mb();
 	if (hv_rescan_needed())
 		return;
+	/* A trailing packet or a follow-up sweep can still fail. Renew
+	 * the budget only after the inventory and receive ring are idle. */
+	sc->attempts = 0;
 	if (atomic_load_acq_32(&sc->platform.intr.pending) & VMBUS_INTR_CHANNEL)
 		schedule_rescan(sc);
 	goto resume;
 
 failed:
 	hv_disk_shutdown(set);
-	atomic_store_rel_32(&sc->armed, 0);
+	sc->refreshing = false;
+	if (sc->attempts < RECONNECT_ATTEMPTS)
+		goto again;
+	/* No further interrupts or offline requests can restart the loop.
+	 * A later controller unit-init can request a new bounded attempt. */
+	sc->attempts = 0;
+	atomic_store_rel_32(&sc->retry, 1);
 done:
 	atomic_store_rel_32(&sc->scheduled, 0);
+	/* Unit-init may have consumed the retry while this fork was
+	 * still scheduled. In that case its enqueue was coalesced. */
+	mb();
+	if (!atomic_load_acq_32(&sc->retry))
+		schedule_rescan(sc);
 resume:
 	/* Re-enter START to recheck ownership, cancellation and generation.
 	 * An IRP parked here has not issued a command. */
@@ -269,17 +315,6 @@ rollback(struct hv_controller *sc)
 	if (sc->platform.transport != NULL && vmbus_platform_stop(&sc->platform))
 		return (EISCONN);
 	return (vmbus_dma_free(&sc->transport));
-}
-
-/* Recheck after queuing. Power or the unit association may have changed
- * while this controller waited for its fork lock. */
-static bool
-unit_valid(struct hv_controller *sc, IDB *idb, UCB *unit)
-{
-	return (unit != NULL && unit->ucb$w_unit == 0 &&
-	    !unit->ucb$v_power && !unit->ucb$v_tim &&
-	    (sc->unit == NULL || sc->unit == unit) &&
-	    connected(sc, idb, unit->ucb$l_ddb, unit->ucb$l_crb));
 }
 
 static int
@@ -372,7 +407,7 @@ hv_unitinit(IDB *idb, UCB *unit)
 		return (SS$_NORMAL);
 	mb();
 	if (sc->ready) {
-		if (atomic_load_acq_32(&sc->retry))
+		if (vmbus_clear_bits(&sc->retry, 1) & 1)
 			schedule_rescan(sc);
 		atomic_store_rel_32(&sc->busy, 0);
 		return (SS$_NORMAL);
@@ -424,7 +459,5 @@ hv_qio_ready(void)
 {
 	struct hv_controller *sc = &hv_controller;
 
-	return (sc->ready && sc->children.attached && sc->children.channel.ch_opened &&
-	    unit_valid(sc, sc->irq.idb, sc->unit) &&
-	    HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) == 0);
+	return (sc->children.attached && sc->children.channel.ch_opened && worker_ready(sc));
 }

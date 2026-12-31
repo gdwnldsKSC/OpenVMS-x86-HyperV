@@ -68,6 +68,7 @@ void child_identity(unsigned, uint8_t, uint8_t, uint8_t);
 void child_inventory(unsigned, enum disk_reply);
 void child_stale_report(void);
 void child_scanned(void);
+void child_trailing_completion(void);
 void child_notify(unsigned);
 void child_during_io(unsigned);
 void hot_read(struct hv_unit *, bool);
@@ -77,6 +78,8 @@ void hot_stale(void);
 void hot_offline(struct hv_unit *);
 void hot_park(struct hv_unit *);
 void hot_resume(void);
+void hot_failed(void);
+void test_reopened(struct hv_unit *);
 
 bool
 hyperv_identify(void)
@@ -422,6 +425,7 @@ test_hotplug(VEC *vec)
 	CHECK(!b->ucb$v_online && !added->lun);
 	CHECK(((UCB *)&slots[128])->ucb$v_online);
 	hot_park(first);
+	disk_done(0);
 	run_fork();
 	child_scanned();
 	CHECK(!pending && b->ucb$v_online && !b->ucb$v_valid);
@@ -487,6 +491,148 @@ test_hotplug(VEC *vec)
 	run_scan(3);
 	CHECK(!pending && a->ucb$v_valid && b->ucb$v_valid);
 	puts("PASS  deferred power retry, bounded notification bursts and unchanged valid volumes");
+}
+
+/* The controller fork owns both channel recovery and inventory.
+ * One failed teardown and a successful retry must use the same pages. */
+static void
+test_reconnect(VEC *vec)
+{
+	struct hv_unit *first = &slots[1], *second = &slots[2];
+	UCB *a = (UCB *)first, *b = (UCB *)second;
+	const struct storvsc_lun *binding = first->lun;
+	uint32_t generation;
+
+	hot_read(first, true);
+	generation = first->generation;
+	hot_hold(first);
+	b->ucb$l_devchar |= DEV$M_MNT;
+	notify_bus(vec, 11);
+	hot_park(second);	/* the notification is still on the ring */
+	child_stale_report();
+	run_fork();
+	disk_done(1);
+	CHECK(pending && !a->ucb$v_online && !b->ucb$v_online && !a->ucb$v_valid);
+	CHECK(!first->disk.ucb$q_maxblock_64 && generation != first->generation);
+	child_trace("QGSSSSOC");
+	puts("PASS  stale REPORT LUNS completion stops discovery and retains DMA");
+
+	/* The second disk is still mounted. Replace both drives during
+	 * the outage and inject another hint halfway through recovery. */
+	child_identity(0, 5, 'A', 2);
+	child_identity(1, 0, 'D', 0);
+	child_retry(OK, ACCEPT, 8192 + 255);
+	run_fork();
+	child_trace("QGSSSSOCCDGSSSSO");
+	CHECK(!a->ucb$v_online && !b->ucb$v_online);
+	child_inventory(3, DISK_OK);
+	run_fork();
+	CHECK(!a->ucb$v_online && !b->ucb$v_online);
+	notify_bus(vec, 11);
+	run_fork();
+	child_scanned();
+	CHECK(pending && a->ucb$v_online && !b->ucb$v_online);
+	run_scan(3);
+	CHECK(!pending && !b->ucb$v_online && !b->ucb$v_valid);
+	CHECK(first->lun == binding && binding->id.type == 3 && binding->id.value[7] == 5);
+	hot_failed();
+	test_reopened(first);
+	hot_stale();
+	puts("PASS  replacement during reconnect, parked read, stale write and mounted disk protection");
+	puts("PASS  new transfer limit, PACKACK, write, readback and flush on the reopened primary");
+
+	b->ucb$l_devchar &= ~DEV$M_MNT;
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && b->ucb$v_online && !b->ucb$v_valid);
+	hot_read(second, true);
+
+	/* A later failure with an immediately acknowledged teardown.
+	 * No IRQ or QIO should be needed to reopen and remove LUN zero. */
+	notify_bus(vec, 1);
+	run_fork();
+	child_trace("QGSSSSOCCDGSSSSOCD");
+	CHECK(pending && !a->ucb$v_online && !b->ucb$v_online);
+	run_fork();
+	child_trace("QGSSSSOCCDGSSSSOCDGSSSSO");
+	run_scan(2);
+	CHECK(!pending && !a->ucb$v_online && b->ucb$v_online && !b->ucb$v_valid);
+	hot_read(second, true);
+	CHECK(starts == 4 && allocations == 4 && frees == 3 && stops == 3);
+	puts("PASS  idle channel loss, automatic second reconnect and missing disk removal");
+}
+
+static void
+test_trailing_reply(VEC *vec)
+{
+	unsigned i;
+
+	notify_bus(vec, 1);
+	run_fork();
+	for (i = 0; i < 3; i++) {
+		run_fork();	/* OPEN and negotiate */
+		child_inventory(2, DISK_OK);
+		child_trailing_completion();
+		run_fork();
+		run_fork();
+		child_scanned();
+		run_fork();	/* reject the extra completion */
+		CHECK(!((UCB *)&slots[2])->ucb$v_online);
+	}
+	CHECK(!pending);
+	hot_offline(&slots[2]);
+	puts("PASS  extra completion after each final report cannot renew the reconnect budget");
+}
+
+static void
+test_retry_limit(void)
+{
+	struct hv_unit *first = &slots[1];
+	uint32_t generation = first->generation;
+
+	/* Losing the correct processor or power pauses recovery without
+	 * consuming a retry or touching the failed mapping. */
+	vp = 1;
+	run_fork();
+	CHECK(!pending);
+	vp = 0;
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	unit.ucb$v_power = 1;
+	run_fork();
+	CHECK(!pending);
+	unit.ucb$v_power = 0;
+	child_trace("QGSSSSOC");
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	child_retry(WRONG_DISCONNECT, ACCEPT, 0);
+	run_fork();
+	child_trace("QGSSSSOCCD");
+	CHECK(pending && first->generation == generation);
+	hot_offline(first);
+	child_retry(OK, REJECT_END, 0);
+	run_fork();
+	child_trace("QGSSSSOCCDDGSSSSOCD");
+	CHECK(pending && first->generation == generation);
+	hot_offline(first);
+	puts("PASS  VP and power deferral, rejected GPADL release and failed renegotiation");
+
+	/* Third OPEN succeeds but discovery fails again. A new automatic
+	 * budget here would loop forever against an unhealthy host. */
+	child_retry(OK, ACCEPT, 0);
+	run_fork();
+	child_stale_report();
+	run_fork();
+	disk_done(1);
+	child_trace("QGSSSSOCCDDGSSSSOCDGSSSSOC");
+	hot_offline(first);
+	CHECK(!pending && first->generation == generation);
+	child_retry(OK, ACCEPT, 0);
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	run_fork();
+	run_scan(1);
+	CHECK(!pending && !((UCB *)&slots[128])->ucb$v_online);
+	hot_read(first, true);
+	puts("PASS  failed recovery scan exhausts three attempts, controller unit-init restarts recovery");
 }
 
 int
@@ -666,13 +812,8 @@ main(void)
 		test_hotplug(vec);
 		test_fallback(vec);
 		test_identity(vec);
-		notify_bus(vec, 11);
-		child_stale_report();
-		run_fork();
-		disk_done(1);
-		CHECK(!pending && !((UCB *)&slots[1])->ucb$v_online &&
-		    !((UCB *)&slots[2])->ucb$v_online);
-		puts("PASS  stale REPORT LUNS completion stops discovery and retains DMA");
+		test_reconnect(vec);
+		test_trailing_reply(vec);
 		return (EXIT_SUCCESS);
 	}
 	if (recovery) {
@@ -683,14 +824,34 @@ main(void)
 	if (sense_loss) {
 		test_sense_loss(slots);
 		puts("PASS  stale REQUEST SENSE completion, retained DMA and primary shutdown");
+		run_fork();	/* CLOSE still failing */
+		child_trace("QGSSSSOCC");
+		child_retry(WRONG_OPEN_ID, ACCEPT, 0);
+		run_fork();
+		child_trace("QGSSSSOCCCDGSSSSOCD");
+		hot_offline(&slots[1]);
+		child_retry(OK, ACCEPT, 0);
+		run_fork();
+		run_scan(1);
+		CHECK(!pending);
+		hot_read(&slots[1], true);
+		puts("PASS  failed CLOSE and stale OPEN reply, fresh handle and third-attempt recovery");
 		return (EXIT_SUCCESS);
 	}
 	if (cache_loss) {
 		test_flush_loss(slots);
 		puts("PASS  stale flush completion, retained DMA and primary shutdown");
+		test_retry_limit();
 		return (EXIT_SUCCESS);
 	}
 	test_qio(slots, &vp, discover);
+	child_retry(OK, ACCEPT, 0);
+	run_fork();
+	run_scan(1);
+	CHECK(!pending && !((UCB *)&slots[1])->ucb$v_valid);
+	hot_read(&slots[1], true);
+	if (!discover)
+		puts("PASS  automatic QIO recovery without replay of the unconfirmed write");
 	slot.didt$l_vec = 0;
 	CHECK(!CTRL() && !UNIT());
 	printf("PASS  %s vector, driver tables, fork, contact and StorVSC retry\n",

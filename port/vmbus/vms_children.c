@@ -12,43 +12,50 @@
 /* FreeBSD's default is 64 Hyper-V frames in each direction. */
 #define STOR_RING_BYTES (64U * VMBUS_PAGE_SIZE)
 
-int
-vms_children_attach(struct vms_children *children, struct vmbus_transport *t)
+static bool
+bus_ready(struct vmbus_transport *t)
 {
-	struct vmbus_inventory *inv;
-	struct vmbus_channel *chan;
-	struct storvsc_softc *stor;
+	return (t != NULL && t->owner != NULL && t->owner->arg == t &&
+	    t->owner->post != NULL && t->owner->receive != NULL &&
+	    t->owner->signal != NULL && !t->unloading);
+}
+
+static int
+open_primary(struct vms_children *children, struct vmbus_transport *t)
+{
+	struct vmbus_inventory *inv = &children->devices;
+	struct vmbus_channel *chan = &children->channel;
+	struct storvsc_softc *stor = &children->storage;
+	const struct vmbus_child *child;
 	struct vmbus_chan_br br;
 	unsigned i;
 	int error;
 
-	if (children == NULL || t == NULL || t->owner == NULL ||
-	    t->owner->arg != t || t->owner->signal == NULL || t->unloading)
-		return (EINVAL);
-	inv = &children->devices;
-	chan = &children->channel;
-	stor = &children->storage;
-	if (inv->complete || chan->ch_vmbus != NULL || children->rings.vaddr != NULL)
-		return (EBUSY);
-
-	/* A completed bus scan can legitimately contain no storage devices. */
-	error = vmbus_enumerate(t->owner, &gStorVscDeviceType, chan, inv);
-	if (error)
-		return (error == ENOENT && inv->complete ? 0 : error);
+	if (!inv->complete || t->owner->primary != chan ||
+	    chan->ch_vmbus != t->owner || chan->ch_subidx != 0)
+		return (ENXIO);
 	for (i = 0; i < inv->count; i++)
 		if (inv->child[i].id == chan->ch_id)
 			break;
-	if (i == inv->count || t->owner->primary != chan)
+	if (i == inv->count)
 		return (EIO);
+	child = &inv->child[i];
+	if (memcmp(&child->type, &gStorVscDeviceType, sizeof(child->type)) ||
+	    memcmp(&child->type, &chan->ch_guid_type, sizeof(child->type)) ||
+	    memcmp(&child->instance, &chan->ch_guid_inst, sizeof(child->instance)))
+		return (ENXIO);
 
-	error = hyperv_dma_alloc(&children->rings, 2 * STOR_RING_BYTES);
-	if (error)
-		return (error);
+	/* An earlier CLOSE or GPADL disconnect may have failed. Only
+	 * open_br may clear the rings, after teardown succeeds. */
+	if ((chan->ch_opened || chan->ch_bufring_gpadl != 0) &&
+	    vmbus_chan_close_direct(chan))
+		return (EISCONN);
 	error = hyperv_dma_rings(&children->rings, STOR_RING_BYTES, &br);
 	if (error)
 		return (error);
 
 	chan->ch_vcpuid = 0;
+	chan->ch_signal_error = 0;
 	stor->hs_chan = chan;
 	stor->hs_wait = vmbus_transport_wait;
 	stor->hs_wait_io = vmbus_transport_wait_io;
@@ -56,8 +63,51 @@ vms_children_attach(struct vms_children *children, struct vmbus_transport *t)
 	error = hv_storvsc_connect_vsp(stor, &br);
 	if (error)
 		return (error);
-	children->attached = &inv->child[i];
+	children->attached = child;
 	return (0);
+}
+
+int
+vms_children_attach(struct vms_children *children, struct vmbus_transport *t)
+{
+	struct vmbus_inventory *inv;
+	struct vmbus_channel *chan;
+	int error;
+
+	if (children == NULL || !bus_ready(t))
+		return (EINVAL);
+	inv = &children->devices;
+	chan = &children->channel;
+	if (inv->complete || chan->ch_vmbus != NULL || children->rings.vaddr != NULL)
+		return (EBUSY);
+
+	/* A completed bus scan can legitimately contain no storage devices. */
+	error = vmbus_enumerate(t->owner, &gStorVscDeviceType, chan, inv);
+	if (error)
+		return (error == ENOENT && inv->complete ? 0 : error);
+	error = hyperv_dma_alloc(&children->rings, 2 * STOR_RING_BYTES);
+	if (error)
+		return (error);
+	return (open_primary(children, t));
+}
+
+int
+vms_children_reconnect(struct vms_children *children, struct vmbus_transport *t)
+{
+	struct storvsc_softc *stor;
+
+	if (children == NULL)
+		return (EINVAL);
+	stor = &children->storage;
+	children->attached = NULL;
+	stor->vmstor_proto_version = VMSTOR_INVALID_PROTOCOL_VERSION;
+	if (!bus_ready(t) || stor->hs_chan != &children->channel ||
+	    children->rings.vaddr == NULL)
+		return (ENXIO);
+	if (t->owner->pending.bus != NULL || stor->hs_cancelled != NULL)
+		return (EBUSY);
+	/* Keep hs_xactid across every attempt, including failed negotiations. */
+	return (open_primary(children, t));
 }
 
 int

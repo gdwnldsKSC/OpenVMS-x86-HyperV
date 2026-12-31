@@ -165,10 +165,11 @@ disk_notify(struct storage_peer *storage, unsigned op)
 	boolean_t signal;
 	bool empty = vmbus_txbr_empty(&storage->tx);
 
-	CHECK(storage->accepted && !storage->next && (op == 11 || op == 2));
+	/* COMPLETEIO on an idle channel has no matching request. */
+	CHECK(storage->accepted && !storage->next && (op == 1 || op == 11 || op == 2));
 	iov.iov_base = (char *)packet;
 	iov.iov_len = storage->accepted >= 0x0501 ? 80 : 64;
-	put(packet, 0x00020006);
+	put(packet, op == 1 ? 0x0002000b : 0x00020006);
 	put(packet + 4, iov.iov_len / 8);
 	put(packet + 16, op);
 	CHECK(vmbus_txbr_write(&storage->tx, &iov, 1, &signal) == 0 && !!signal == empty);

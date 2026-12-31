@@ -21,6 +21,9 @@ struct vms_children {
 /* Zero before first use. Detach before UNLOAD, including on failed attach.
  * EISCONN retains the mapping and requires a later teardown attempt. */
 int vms_children_attach(struct vms_children *, struct vmbus_transport *);
+/* Serialized VP 0 worker, with disk I/O stopped. Reopen the same primary
+ * on the connected bus. Keep all mappings resident on every failure. */
+int vms_children_reconnect(struct vms_children *, struct vmbus_transport *);
 int vms_children_detach(struct vms_children *);
 
 #endif /* VMS_CHILDREN_H */

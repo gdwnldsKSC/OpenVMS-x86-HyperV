@@ -114,9 +114,13 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 	bool writing;
 	int status;
 
-	if (hv_qio_target(ucb) == NULL)
+	/* A reconnect and PACKACK can reuse this UCB. Never stamp a
+	 * request accepted against the old binding with a later generation. */
+	if (ucb->ucb$w_size < sizeof(struct hv_unit))
 		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
 	generation = atomic_load_acq_32(&((struct hv_unit *)ucb)->generation);
+	if (hv_qio_target(ucb) == NULL)
+		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
 	/* No buffer to lock for a cache or volume control. */
 	if (irp->irp$l_func == IO$_FLUSH || irp->irp$l_func == IO$_PACKACK ||
 	    irp->irp$l_func == IO$_AVAILABLE) {

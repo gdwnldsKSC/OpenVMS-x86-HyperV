@@ -6,6 +6,7 @@
 
 #include <stdlib.h>
 #include "loopback.h"
+#include "peer_fault.h"
 
 #define CHECK(expr) do { \
 	if (!(expr)) { \
@@ -13,13 +14,6 @@
 		exit(EXIT_FAILURE); \
 	} \
 } while (0)
-
-enum fault {
-	OK, NO_PRIMARY, SHORT_OFFER, BAD_ID, SCAN_TIMEOUT,
-	BAD_HANDLE, NEGATIVE_CONNECT, FAIL_CONTINUATION,
-	NEGATIVE_OPEN, WRONG_CHANNEL, WRONG_OPEN_ID, SHORT_OPEN, LOST_OPEN,
-	FAIL_CLOSE, WRONG_DISCONNECT, FAILED_ROLLBACK
-};
 
 enum { FRAME = 4096, RELID = 37, VP = 3, TX_PAGES = 2 };
 extern const uint64_t base_pfn;
@@ -30,7 +24,7 @@ struct peer {
 	unsigned pages, tx_pages, sent, offer, reply, vp;
 	const uint64_t *pfns;
 	uint32_t handle;
-	char trace[32];
+	char trace[128];
 	uint8_t open_data[120];
 };
 

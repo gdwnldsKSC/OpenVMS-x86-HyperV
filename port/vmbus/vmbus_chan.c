@@ -164,7 +164,8 @@ vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
 	req = vmbus_msghc_dataptr(mh);
 	req->chm_hdr.chm_type = VMBUS_CHANMSG_TYPE_CHOPEN;
 	req->chm_chanid = chan->ch_id;
-	req->chm_openid = chan->ch_id;
+	/* Reject a delayed OPEN response from a previous ring mapping. */
+	req->chm_openid = chan->ch_bufring_gpadl;
 	req->chm_gpadl = chan->ch_bufring_gpadl;
 	req->chm_vcpuid = chan->ch_vcpuid;
 	req->chm_txbr_pgcnt = txbr_size >> VMBUS_PAGE_SHIFT;

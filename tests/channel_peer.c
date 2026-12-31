@@ -70,7 +70,7 @@ post_message(void *arg, const void *data, size_t length)
 	case 5: /* open */
 		host->trace[step] = 'O';
 		CHECK(length == 148 && host->sent == host->pages);
-		CHECK(word(p + 8) == RELID && word(p + 12) == RELID);
+		CHECK(word(p + 8) == RELID && word(p + 12) == host->handle);
 		CHECK(word(p + 16) == host->handle && word(p + 20) == host->vp);
 		CHECK(word(p + 24) == (host->tx_pages ? host->tx_pages : TX_PAGES));
 		CHECK(memcmp(p + 28, host->open_data, sizeof(host->open_data)) == 0);
@@ -148,7 +148,7 @@ receive_message(void *arg, struct vmbus_message *msg)
 		if (fault == SHORT_OPEN)
 			msg->msg_dsize = 16;
 		put(p + 8, RELID + (fault == WRONG_CHANNEL));
-		put(p + 12, RELID + (fault == WRONG_OPEN_ID));
+		put(p + 12, host->handle - (fault == WRONG_OPEN_ID));
 		put(p + 16, fault == NEGATIVE_OPEN || fault == FAILED_ROLLBACK);
 		return 0;
 	case 12:

@@ -4,6 +4,8 @@
 #ifndef DISK_TEST_H
 #define DISK_TEST_H
 
+#include "peer_fault.h"
+
 /* Expected commands on the in-memory storage peer, in wire order. */
 enum disk_reply {
 	DISK_OK, DISK_ERROR, DISK_STALE, DISK_EMPTY, DISK_PROTECTED, DISK_SHORT,
@@ -12,6 +14,8 @@ enum disk_reply {
 	DISK_CANCEL_AFTER, DISK_CANCEL_WAIT, DISK_TIMEOUT_WAIT
 };
 
+void child_retry(enum fault, enum response, unsigned limit);
+void child_trace(const char *);
 void disk_expect(unsigned, unsigned, bool, uint64_t, uint32_t, enum disk_reply);
 void disk_expect_fua(unsigned, unsigned, bool, uint64_t, uint32_t, enum disk_reply);
 void disk_expect_flush(unsigned, unsigned, enum disk_reply);

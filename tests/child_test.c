@@ -23,12 +23,14 @@ static struct {
 	struct lun_peer lun;
 	struct disk_peer disk;
 	struct {
-		bool armed;
+		bool armed, trailing;
 		unsigned mask, index;
 		enum disk_command phase;
 		enum disk_reply report;
 	} scan;
-	bool probing;
+	bool probing, opened, retained;
+	uint32_t released;
+	uint64_t last_request;
 	enum scenario scenario;
 	unsigned allocations, frees, contacts, unloads, extra;
 	uint64_t page[6][FRAME / 8];
@@ -66,6 +68,7 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 	if (bytes == sizeof(host.disk.data)) {
 		CHECK(!host.probing && scan_complete());
 		CHECK(host.t->owner->primary->ch_opened && !host.frees);
+		host.last_request = host.storage.last_id;
 		disk_map(&host.disk, dma);
 		return (0);
 	}
@@ -162,6 +165,19 @@ poll_peer(void *arg)
 	if (error == ETIMEDOUT)
 		return;
 	CHECK(!error);
+	if (word(msg.msg_data) == 12 && word(msg.msg_data + 8) == ctl->handle) {
+		CHECK(!host.opened);
+		host.released = ctl->handle;
+		host.retained = false;
+	}
+	if (word(msg.msg_data) == 6 && !word(msg.msg_data + 16)) {
+		/* Every successful OPEN requires a fresh VSTOR handshake.
+		 * Preserve the wire transaction sequence and the DMA mapping. */
+		CHECK(!host.opened);
+		host.opened = true;
+		host.storage.calls = host.storage.queries = host.storage.accepted = 0;
+		host.storage.next = 7;
+	}
 	if (word(msg.msg_data) == 4 && !host.extra &&
 	    (host.scenario == MULTIPLE || host.scenario == REPEATED_ID ||
 	    host.scenario == REPEATED_DEVICE)) {
@@ -229,9 +245,17 @@ child_inventory(unsigned mask, enum disk_reply report)
 }
 
 void
+child_trailing_completion(void)
+{
+	CHECK(host.scan.armed && !host.scan.trailing);
+	host.scan.trailing = true;
+}
+
+void
 child_scanned(void)
 {
-	CHECK(host.scan.armed && host.scan.index == 128 && host.scan.phase == PEER_REPORT);
+	CHECK(host.scan.armed && !host.scan.trailing && host.scan.index == 128);
+	CHECK(host.scan.phase == PEER_REPORT);
 	CHECK(!host.disk.calls && !host.disk.count && !host.disk.notify);
 	host.scan.armed = false;
 }
@@ -266,6 +290,11 @@ inventory_step(void)
 		if (index == 64) {
 			/* Target one has become empty since the boot scan. */
 			host.scan.index = 128;
+			if (host.scan.trailing) {
+				/* A second completion shares the final REPORT LUNS edge. */
+				disk_notify(&host.storage, 1);
+				host.scan.trailing = false;
+			}
 			return;
 		}
 		CHECK(index == 0);
@@ -296,6 +325,16 @@ inventory_step(void)
 	host.scan.phase = index == 64 ? PEER_REPORT : PEER_INQUIRY;
 }
 
+/* A failed CLOSE leaves both the ring and the command data exposed to
+ * the host. Check our marks until a matching disconnect is returned. */
+#define RETAINED_MARK 0x5a5a5a5a5a5a5a5aULL
+static void
+check_retained(void)
+{
+	if (host.retained)
+		CHECK(host.rings[FRAME / 8] == RETAINED_MARK && host.disk.data[0][0] == RETAINED_MARK);
+}
+
 static uint64_t
 hypercall(void *arg, uint64_t code, uint64_t input)
 {
@@ -303,8 +342,18 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 	uint8_t *p = post->hc_data;
 
 	CHECK(input == host.t->input.paddr);
+	check_retained();
 	if (code == HYPERCALL_SIGNAL_EVENT) {
-		CHECK(word((uint8_t *)post) == 0x123 && !host.frees);
+		CHECK(word((uint8_t *)post) == 0x123 && host.opened && !host.frees);
+		if (host.disk.mapped) {
+			/* The same pages back the peer's RX view across opens.
+			 * Observe the request even if we return a stale reply. */
+			uint64_t header[2];
+
+			CHECK(!vmbus_rxbr_peek(&host.storage.rx, header, sizeof(header)));
+			CHECK(header[1] > host.last_request);
+			host.last_request = header[1];
+		}
 		if (host.storage.next)
 			CHECK(host_step(&host.storage) == 0);
 		else if (host.probing)
@@ -330,8 +379,18 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 			response(17);
 		break;
 	default:
+		if (word(p) == 3)
+			CHECK(!host.control.offer);
+		if (word(p) == 8 && host.control.handle) {
+			/* Only a matching disconnect frees the old mapping. */
+			CHECK(host.disk.mapped && host.released == host.control.handle);
+			CHECK(word(p + 12) != host.control.handle);
+			CHECK(!host.rings[0] && !host.rings[64 * FRAME / 8] && !host.rings[FRAME / 8]);
+		}
 		if (post_message(&host.control, p, post->hc_dsize))
 			return (5);
+		if (word(p) == 7)
+			host.opened = false;
 		if (word(p) == 3 && host.scenario == EMPTY)
 			host.control.offer = 3;
 	}
@@ -352,7 +411,6 @@ prepare(struct vmbus_transport *t, enum scenario scenario)
 	host.scenario = scenario;
 	vmbus_rxbr_init(&host.storage.rx);
 	vmbus_txbr_init(&host.storage.tx);
-	host.storage.next = 7;
 	host.storage.target = 0x0600;
 	host.control.tx_pages = 64;
 	host.control.pages = 128;
@@ -426,6 +484,24 @@ child_test_stage(unsigned attempt)
 		CHECK(bus->primary->ch_opened && bus->event_id == RELID);
 		CHECK(strcmp(host.control.trace, "QGSSSSO") == 0);
 	}
+}
+
+void
+child_retry(enum fault fault, enum response response, unsigned limit)
+{
+	CHECK(host.disk.mapped && !host.probing && !host.control.reply);
+	host.control.fault = fault;
+	host.storage.response = response;
+	host.storage.limit = limit;
+}
+
+void
+child_trace(const char *expected)
+{
+	check_retained();
+	CHECK(host.contacts == 1 && !host.unloads && host.allocations == 1 && !host.frees);
+	CHECK(host.disk.mapped && !host.control.reply);
+	CHECK(!strcmp(host.control.trace, expected));
 }
 
 /* Set up a bounded piece of writable media. A zero length restores the
@@ -549,7 +625,11 @@ disk_expect(unsigned target, unsigned lun, bool writing, uint64_t first,
 		capacity = 0x30000000;
 	}
 	CHECK(blocks && first < capacity && blocks <= capacity - first);
-	limit = (128 * 1024) / sector;
+	limit = host.storage.limit;
+	if (!limit || limit > 128 * 1024)
+		limit = 128 * 1024;
+	limit /= sector;
+	CHECK(limit);
 	while (blocks) {
 		struct disk_request *req = next_command(target, lun, PEER_RW,
 		    blocks > limit ? DISK_OK : reply);
@@ -593,6 +673,9 @@ disk_done(unsigned calls)
 		CHECK(ch && ch->ch_opened && ch->ch_bufring_gpadl == host.control.handle);
 		CHECK(host.disk.mapped && !host.frees && !host.unloads);
 		CHECK(strchr(host.control.trace, 'C'));
+		check_retained();
+		host.rings[FRAME / 8] = host.disk.data[0][0] = RETAINED_MARK;
+		host.retained = true;
 	}
 	host.disk.calls = host.disk.count = 0;
 }

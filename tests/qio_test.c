@@ -312,7 +312,6 @@ hot_park(struct hv_unit *dev)
 	issue();
 	service();
 	CHECK(q.locks == 1 && !q.completions && !q.copies && !q.pending);
-	disk_done(0);
 }
 
 void
@@ -321,6 +320,14 @@ hot_resume(void)
 	disk_expect(0, 0, false, 0, 1, DISK_OK);
 	service();
 	verify(SS$_NORMAL, 512, 0, 1);
+}
+
+void
+hot_failed(void)
+{
+	/* A rescan parked this IRP before losing the primary. */
+	service();
+	verify(SS$_DEVOFFLINE, 0, 0, 0);
 }
 
 void
@@ -506,6 +513,20 @@ flush_case(struct hv_unit *unit, enum disk_reply reply, unsigned status)
 	CHECK(!q.locks && q.pending);
 	service();
 	verify(status, 0, 0, reply == DISK_TIMEOUT ? 2 : 1);
+}
+
+void
+test_reopened(struct hv_unit *dev)
+{
+	CHECK(!((UCB *)dev)->ucb$v_valid && dev->disk.ucb$l_maxbcnt == 8192);
+	reject(dev, IO$_READLBLK, 8193, 0, SS$_BADPARAM);
+	prepare(dev, IO$_WRITELBLK, 512, 0);
+	issue();
+	service();
+	verify(SS$_VOLINV, 0, 0, 0);
+	hot_read(dev, true);
+	write_case(dev, IO$_WRITELBLK, 0, 0, 8192, DISK_OK, SS$_NORMAL, 8192);
+	flush_case(dev, DISK_OK, SS$_NORMAL);
 }
 
 static void packack(struct hv_unit *, unsigned, unsigned);
