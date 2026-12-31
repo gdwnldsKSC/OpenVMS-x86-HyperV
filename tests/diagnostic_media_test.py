@@ -32,8 +32,8 @@ def records(data, start, header):
     return rows
 
 
-def test(source, driver, output):
-    digest = dvd.build(source, driver, output, verify_only=True)
+def test(source, driver, output, embedded=False):
+    digest = dvd.build(source, driver, output, verify_only=True, embedded=embedded)
     print(f"PASS  complete DVD readback {digest}")
     image = driver.read_bytes()
     rejected(dvd.build, source, driver, output)
@@ -51,9 +51,21 @@ def test(source, driver, output):
         dvd.require(lines[:-8] == records(old, *cfg) and
                     sum(dvd.NAME in row for row in lines) == 1, "Bad configuration merge")
         lines = records(new, *startup)
-        dvd.require(lines.pop(278) == dvd.SELECT and lines.pop(273) == dvd.BANNER and
+        banner = dvd.EMBEDDED_BANNER if embedded else dvd.BANNER
+        dvd.require(lines.pop(278) == dvd.SELECT and lines.pop(273) == banner and
                     lines == records(old, *startup), "Startup records lost or reordered")
         print("PASS  original configuration and startup records preserved in order")
+
+        # Parse the platform file independently of the builder's absolute offset.
+        platform = (dvd.MD+63899*512, dvd.MD+181*512)
+        expected = records(old, *platform)
+        if embedded:
+            dvd.require(expected[131].strip() == b"ALIAS {" and expected[187].strip() == b"}"
+                        and expected[183].strip().startswith(b"//"), "Unexpected ALIAS section")
+            expected[183] = b" MSFT1000 , __VMS$_EMBEDDED".ljust(79)
+            rejected(dvd.embedded_alias, new)
+        dvd.require(records(new, *platform) == expected, "Unexpected platform mapping")
+        print("PASS  platform aliases and variant-specific startup banner")
 
         for layout in (dvd.INNER, dvd.OUTER):
             base, ibmap, bmap, cluster, fid, lbn, _, page, at, runs = layout
@@ -78,4 +90,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "driver", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--embedded", action="store_true", help="Check the HVD2 discovery probe")
     test(**vars(parser.parse_args()))
