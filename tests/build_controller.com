@@ -69,3 +69,5 @@ $ define/user hv_test_cache_loss 1
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_sense_loss 1
 $ run [.tests.controller]controller_test.exe
+$ define/user hv_test_hotplug 1
+$ run [.tests.controller]controller_test.exe

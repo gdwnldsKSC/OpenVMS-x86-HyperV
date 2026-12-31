@@ -30,6 +30,7 @@ struct storvsc_softc {
 	int (*hs_wait)(void *);
 	void *hs_wait_arg;
 	uint64_t hs_xactid;
+	uint32_t hs_rescan;	/* Set on a bus notification, cleared by the worker. */
 
 	/* Published only after ENDINITIALIZATION succeeds. */
 	int vmstor_proto_version;
@@ -41,6 +42,10 @@ struct storvsc_softc {
 /* On success the caller owns the open channel. EISCONN requires a close
  * retry before the caller can release or reuse the ring memory. */
 int hv_storvsc_connect_vsp(struct storvsc_softc *, const struct vmbus_chan_br *);
+
+/* Idle primary only. Drain one bounded batch without waiting. Recheck
+ * the receive ring before yielding, even if notifications coalesced. */
+int hv_storvsc_poll(struct storvsc_softc *);
 
 /* The caller supplies the SCSI address. INQUIRY fills the identification
  * fields and READ CAPACITY fills the geometry. Zero before first use. */

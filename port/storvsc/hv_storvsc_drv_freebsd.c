@@ -55,6 +55,7 @@
  */
 #define STORVSC_DATA_SEGCNT_MAX		33
 #define STORVSC_DATA_SEGSZ_MAX		VMBUS_PAGE_SIZE
+#define STORVSC_NOTIFY_MAX		64
 #define STORVSC_DATA_SIZE_MAX		\
 	((STORVSC_DATA_SEGCNT_MAX - 1) * STORVSC_DATA_SEGSZ_MAX)
 
@@ -127,39 +128,70 @@ storvsc_next_id(struct storvsc_softc *sc)
 }
 
 /*
- * User-mode counterpart of the semaphore wait and completion path
- * of hv_storvsc_on_channel_callback. Check the envelope before chan_recv
- * strips it. The serialized caller is the only reader of this ring.
+ * Serialized counterpart of hv_storvsc_on_channel_callback. A host
+ * notification can share a ring event with a command completion. Inspect
+ * the envelope before chan_recv strips it and leave rescans to the
+ * controller worker, outside the current command.
  */
 static int
-storvsc_wait(struct storvsc_softc *sc, struct vstor_packet *packet, int size)
+storvsc_receive(struct storvsc_softc *sc, struct vstor_packet *packet, int size,
+    bool waiting)
 {
 	struct vmbus_channel *channel = sc->hs_chan;
 	struct vmbus_chanpkt_hdr hdr;
 	uint64_t request_id;
-	int bytes_recvd = size;
-	int ret;
+	unsigned notifications = 0;
+	int bytes_recvd, ret;
 
-	ret = sc->hs_wait(sc->hs_wait_arg);
-	if (ret != 0)
-		return (ret);
-	ret = vmbus_rxbr_peek(&channel->ch_rxbr, &hdr, sizeof(hdr));
-	if (ret != 0)
-		return (ret);
-	if (hdr.cph_type != VMBUS_CHANPKT_TYPE_COMP ||
-	    VMBUS_CHANPKT_GETLEN(hdr.cph_hlen) != sizeof(hdr) ||
-	    VMBUS_CHANPKT_GETLEN(hdr.cph_tlen) != sizeof(hdr) + size ||
-	    vmbus_rxbr_available(&channel->ch_rxbr) <
-	    sizeof(hdr) + size + sizeof(uint64_t))
-		return (EIO);
+	for (;;) {
+		if (vmbus_rxbr_empty(&channel->ch_rxbr)) {
+			if (!waiting)
+				return (0);
+			ret = sc->hs_wait(sc->hs_wait_arg);
+			if (ret != 0)
+				return (ret);
+		}
+		if (vmbus_rxbr_peek(&channel->ch_rxbr, &hdr, sizeof(hdr)) != 0 ||
+		    VMBUS_CHANPKT_GETLEN(hdr.cph_hlen) != sizeof(hdr) ||
+		    VMBUS_CHANPKT_GETLEN(hdr.cph_tlen) != sizeof(hdr) + size ||
+		    vmbus_rxbr_available(&channel->ch_rxbr) <
+		    sizeof(hdr) + size + sizeof(uint64_t))
+			return (EIO);
 
-	memset(packet, 0, sizeof(*packet));
-	ret = vmbus_chan_recv(channel, packet, &bytes_recvd, &request_id);
-	if (ret != 0)
-		return (ret);
-	if (request_id != sc->hs_xactid || bytes_recvd != size)
-		return (EIO);
-	return (0);
+		memset(packet, 0, sizeof(*packet));
+		bytes_recvd = size;
+		ret = vmbus_chan_recv(channel, packet, &bytes_recvd, &request_id);
+		if (ret != 0)
+			return (ret);
+		if (bytes_recvd != size)
+			return (EIO);
+		if (hdr.cph_type == VMBUS_CHANPKT_TYPE_COMP)
+			return (waiting && request_id == sc->hs_xactid ? 0 : EIO);
+
+		/* No transaction, completion request or command status. Only
+		 * accept notifications after protocol negotiation succeeds. */
+		if (hdr.cph_type != VMBUS_CHANPKT_TYPE_INBAND ||
+		    hdr.cph_flags != VMBUS_CHANPKT_FLAG_NONE || request_id != 0 ||
+		    sc->vmstor_proto_version <= 0 || packet->flags || packet->status ||
+		    ++notifications > STORVSC_NOTIFY_MAX)
+			return (EIO);
+		switch (packet->operation) {
+		case VSTOR_OPERATION_ENUMERATE_BUS:
+		case VSTOR_OPERATION_REMOVEDEVICE:
+			sc->hs_rescan = 1;
+			break;
+		default:
+			return (EIO);
+		}
+		if (!waiting && notifications == STORVSC_NOTIFY_MAX)
+			return (0);
+	}
+}
+
+static int
+storvsc_wait(struct storvsc_softc *sc, struct vstor_packet *packet, int size)
+{
+	return (storvsc_receive(sc, packet, size, true));
 }
 
 static int
@@ -311,6 +343,7 @@ hv_storvsc_connect_vsp(struct storvsc_softc *sc, const struct vmbus_chan_br *rin
 		return (EBUSY);
 
 	sc->vmstor_proto_version = VMSTOR_INVALID_PROTOCOL_VERSION;
+	sc->hs_rescan = 0;
 	sc->sense_buffer_size = 0;
 	sc->vmscsi_size_delta = 0;
 	memset(&sc->hs_props, 0, sizeof(sc->hs_props));
@@ -436,9 +469,26 @@ static int
 storvsc_abort_io(struct storvsc_softc *sc, int error)
 {
 	sc->vmstor_proto_version = VMSTOR_INVALID_PROTOCOL_VERSION;
+	sc->hs_rescan = 0;
 	if (vmbus_chan_close_direct(sc->hs_chan) != 0)
 		return (EISCONN);
 	return (error);
+}
+
+int
+hv_storvsc_poll(struct storvsc_softc *sc)
+{
+	struct vstor_packet packet;
+	int vmscsi_size_delta, ret;
+
+	if (sc == NULL || sc->hs_chan == NULL || !sc->hs_chan->ch_opened ||
+	    sc->vmstor_proto_version <= 0)
+		return (EINVAL);
+	vmscsi_size_delta = sc->vmscsi_size_delta;
+	ret = storvsc_receive(sc, &packet, VSTOR_PKT_SIZE, false);
+	if (ret != 0)
+		return (storvsc_abort_io(sc, ret));
+	return (0);
 }
 
 static int

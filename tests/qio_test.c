@@ -272,6 +272,72 @@ read_ok(struct hv_unit *unit, unsigned func, unsigned bytes, uint64_t p3,
 	verify(SS$_NORMAL, bytes, lbn, calls);
 }
 
+void
+hot_read(struct hv_unit *dev, bool ack)
+{
+	CHECK(dev->lun && dev->lun->blocks == 4096 && dev->lun->block_size == 512);
+	if (ack)
+		set_volume(dev, IO$_PACKACK);
+	read_ok(dev, IO$_READLBLK, 512, 0, 0, 0, 1, 1);
+}
+
+void
+hot_park(struct hv_unit *dev)
+{
+	prepare(dev, IO$_READLBLK, 512, 0);
+	issue();
+	service();
+	CHECK(q.locks == 1 && !q.completions && !q.copies && !q.pending);
+	disk_done(0);
+}
+
+void
+hot_resume(void)
+{
+	disk_expect(0, 0, false, 0, 1, DISK_OK);
+	service();
+	verify(SS$_NORMAL, 512, 0, 1);
+}
+
+void
+hot_offline(struct hv_unit *dev)
+{
+	reject(dev, IO$_READLBLK, 512, 0, SS$_DEVOFFLINE);
+}
+
+/* Keep one locked write queued across a resize or a remove/add cycle.
+ * Even when the new medium accepts the same LBN, the old IRP must fail
+ * before any user copy or storage request. */
+void
+hot_hold(struct hv_unit *dev)
+{
+	CHECK(active == &primary && !hold_queue && !waiting_count);
+	active = &queued;
+	hold_queue = true;
+	prepare(dev, IO$_WRITELBLK, 512, 0);
+	issue();
+	hold_queue = false;
+	CHECK(waiting_count == 1 && waiting[0] == &queued && q.locks == 1);
+	CHECK(!q.pending && !q.completions && q.irp.irp$q_media == dev->generation);
+	active = &primary;
+}
+
+void
+hot_stale(void)
+{
+	CHECK(active == &primary && waiting_count == 1 && waiting[0] == &queued);
+	active = waiting[0];
+	waiting[0] = NULL;
+	waiting_count = 0;
+	CHECK(q.ucb->ucb$v_online && q.ucb->ucb$v_valid && !q.ucb->ucb$l_irp);
+	CHECK(q.irp.irp$q_media != ((struct hv_unit *)q.ucb)->generation);
+	q.ucb->ucb$l_irp = &q.irp;
+	driver$ddt.ddt$ps_start_2(&q.irp, q.ucb);
+	service();
+	verify(SS$_VOLINV, 0, 0, 0);
+	active = &primary;
+}
+
 static uint8_t
 payload(unsigned i)
 {
@@ -771,25 +837,13 @@ test_media(struct hv_unit *units, bool quiet)
 
 	/* A write that waited through a resize and fresh acknowledgment
 	 * must fail even when its LBN still exists on the new medium. */
-	active = &queued;
-	hold_queue = true;
-	prepare(disk, IO$_WRITELBLK, 512, 0);
-	issue();
-	hold_queue = false;
-	CHECK(waiting_count == 1 && waiting[0] == &queued && q.locks == 1);
-	active = &primary;
+	hot_hold(disk);
 	flush_case(disk, DISK_RESIZED, SS$_MEDOFL);
 	CHECK(!u->ucb$v_valid && !disk->disk.ucb$q_maxblock_64);
 	disk_expect_tur(0, 0, DISK_OK);
 	disk_expect_capacity(0, 0, 2048, 512, DISK_OK);
 	packack(disk, SS$_NORMAL, 2);
-	active = waiting[0];
-	waiting_count = 0;
-	u->ucb$l_irp = &q.irp;
-	driver$ddt.ddt$ps_start_2(&q.irp, u);
-	service();
-	verify(SS$_VOLINV, 0, 0, 0);
-	active = &primary;
+	hot_stale();
 	reject(disk, IO$_WRITELBLK, 1, 2048, SS$_IVADDR);
 	write_case(disk, IO$_WRITELBLK, 2047, 2047, 512, DISK_OK, SS$_NORMAL, 512);
 	if (!quiet)

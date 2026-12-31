@@ -50,7 +50,7 @@ static struct hv_unit slots[HV_UNITS];
 #define unit (*(UCB *)&slots[0])
 static ADP adapter;
 static FKB *pending;
-static bool hyperv;
+static bool hyperv, hotplug;
 static unsigned requests, queued, vp, reads;
 static unsigned allocations, starts, stops, frees;
 
@@ -61,6 +61,16 @@ void test_sense_loss(struct hv_unit *);
 void child_test_start(struct vmbus_transport *, unsigned);
 void child_test_stop(struct vmbus_transport *);
 void child_test_stage(unsigned);
+void child_inventory(unsigned);
+void child_scanned(void);
+void child_notify(unsigned);
+void child_during_io(unsigned);
+void hot_read(struct hv_unit *, bool);
+void hot_hold(struct hv_unit *);
+void hot_stale(void);
+void hot_offline(struct hv_unit *);
+void hot_park(struct hv_unit *);
+void hot_resume(void);
 
 bool
 hyperv_identify(void)
@@ -144,6 +154,16 @@ vmbus_vms_start(struct vmbus_platform *p, struct vmbus_transport *t,
 	CHECK(p->transport == NULL && !guest_id && t->polls && t->msg.vaddr == t);
 	p->transport = t;
 	child_test_start(t, ++starts);
+	if (hotplug && starts == 4) {
+		uint64_t (*call)(void *, uint64_t, uint64_t) = t->hypercall;
+
+		/* Install the real private dispatcher before contact. Keep the
+		 * peer's poll hook for management messages during this test. */
+		t->hypercall = NULL;
+		irq->ops.wait = NULL;
+		CHECK(!vmbus_intr_setup(&p->intr, t, ops, arg));
+		t->hypercall = call;
+	}
 	return (0);
 }
 
@@ -230,6 +250,113 @@ check_disks(void)
 	}
 }
 
+static void
+notify_bus(VEC *vec, unsigned operation)
+{
+	child_notify(operation);
+	vec->vec$ps_isr_pd(&idb, idb.idb$l_vector);
+	CHECK(pending);
+}
+
+static void
+run_scan(unsigned mask)
+{
+	unsigned n;
+
+	child_inventory(mask);
+	for (n = 0; n < HV_DISKS; n += HV_SCAN_BATCH)
+		run_fork();
+	child_scanned();
+}
+
+static void
+test_hotplug(VEC *vec)
+{
+	struct hv_unit *first = &slots[1], *added = &slots[2];
+	UCB *a = (UCB *)first, *b = (UCB *)added;
+	const struct storvsc_lun *binding;
+	unsigned n, generation, before;
+
+	hot_read(first, true);
+	generation = first->generation;
+	before = queued;
+	notify_bus(vec, 11);
+	notify_bus(vec, 11);
+	CHECK(queued == before + 1 && !b->ucb$v_online);
+	child_inventory(3);
+	run_fork();
+	/* No publication halfway through a sweep. A new data request
+	 * waits without a second consumer on the serialized channel. */
+	CHECK(!b->ucb$v_online && !added->lun);
+	hot_park(first);
+	for (n = HV_SCAN_BATCH; n < HV_DISKS; n += HV_SCAN_BATCH)
+		run_fork();
+	child_scanned();
+	CHECK(!pending && b->ucb$v_online && !b->ucb$v_valid);
+	CHECK(first->generation == generation && a->ucb$v_valid);
+	hot_resume();
+	hot_read(added, true);
+	binding = added->lun;
+	puts("PASS  coalesced idle interrupts, staged LUN addition and deferred disk QIO");
+
+	/* No ISR for this hint. The command waiter owns both packets. */
+	hot_hold(added);
+	child_during_io(2);
+	hot_read(first, false);
+	CHECK(pending);
+	run_scan(1);
+	CHECK(!pending && !b->ucb$v_online && !b->ucb$v_valid);
+	CHECK(!(b->ucb$l_devchar & DEV$M_AVL) && !added->disk.ucb$q_maxblock_64);
+	CHECK(first->generation == generation && a->ucb$v_valid);
+	hot_offline(added);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && added->lun == binding && b->ucb$v_online && !b->ucb$v_valid);
+	hot_read(added, true);
+	hot_stale();
+	puts("PASS  interleaved removal, stable unit numbers and stale write rejection after re-add");
+
+	/* A second hint during probe batches requires another full sweep.
+	 * The new drive must not replace a mounted volume in the same slot. */
+	b->ucb$l_devchar |= DEV$M_MNT;
+	notify_bus(vec, 2);
+	child_inventory(0);
+	run_fork();
+	notify_bus(vec, 11);
+	for (n = HV_SCAN_BATCH; n < HV_DISKS; n += HV_SCAN_BATCH)
+		run_fork();
+	child_scanned();
+	CHECK(!a->ucb$v_online && !b->ucb$v_online && pending);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_online && !a->ucb$v_valid && !b->ucb$v_online);
+	hot_read(first, true);
+	b->ucb$l_devchar &= ~DEV$M_MNT;
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && b->ucb$v_online && !b->ucb$v_valid);
+	hot_read(added, true);
+	puts("PASS  repeat scan after a mid-scan event, empty bus recovery and mounted slot protection");
+
+	notify_bus(vec, 11);
+	unit.ucb$v_power = 1;
+	run_fork();
+	CHECK(!pending && a->ucb$v_valid && b->ucb$v_valid);
+	unit.ucb$v_power = 0;
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_valid && b->ucb$v_valid);
+	/* A burst larger than the idle receive budget must yield before
+	 * the first INQUIRY. One interrupt suffices for all 65 hints. */
+	for (n = 0; n < 65; n++)
+		child_notify(11);
+	vec->vec$ps_isr_pd(&idb, idb.idb$l_vector);
+	run_fork();
+	CHECK(pending);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_valid && b->ucb$v_valid);
+	puts("PASS  deferred power retry, bounded notification bursts and unchanged valid volumes");
+}
+
 int
 main(void)
 {
@@ -240,6 +367,9 @@ main(void)
 	int status;
 	unsigned n;
 
+	hotplug = getenv("HV_TEST_HOTPLUG") != NULL;
+	if (hotplug)
+		discover = true;
 	if (!discover)
 		test_vmbus_children();
 	status = driver$init_tables();
@@ -395,6 +525,10 @@ main(void)
 	}
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
 	CHECK(requests == discover && starts == 4 && allocations == 4);
+	if (hotplug) {
+		test_hotplug(vec);
+		return (EXIT_SUCCESS);
+	}
 	if (sense_loss) {
 		test_sense_loss(slots);
 		puts("PASS  stale REQUEST SENSE completion, retained DMA and primary shutdown");

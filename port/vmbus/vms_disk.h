@@ -29,10 +29,14 @@ struct hv_unit {
 
 struct hv_slot {
 	FKB fork;
+	IRP *held;
 	struct hv_unit *unit;
 	volatile uint32_t state;
 	struct storvsc_lun lun;
 	bool present;
+	/* A rescan must not overwrite the geometry behind a queued IRP. */
+	struct storvsc_lun candidate;
+	bool detected, uncertain, optical_lock;
 };
 
 struct hv_disks {
@@ -43,12 +47,14 @@ struct hv_disks {
 	struct storvsc_softc *storage;
 	CPU *cpu;
 	volatile uint32_t enabled;
-	unsigned next, found, unsupported, empty;
+	unsigned next, commit, found, unsupported, empty;
 	uint32_t max_transfer;
 };
 
 int hv_disk_unit(struct hv_disks *, UCB *);
 int hv_disk_scan(struct hv_disks *, struct storvsc_softc *);
+void hv_disk_shutdown(struct hv_disks *);
+bool hv_rescan_needed(void);
 void hv_disk_abort(struct hv_disks *);
 int hv_disk_error(struct hv_disks *, struct hv_unit *, struct storvsc_result *, int);
 int hv_disk_packack(struct hv_disks *, struct hv_unit *);

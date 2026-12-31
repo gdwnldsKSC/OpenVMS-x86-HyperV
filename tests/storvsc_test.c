@@ -11,7 +11,8 @@
 enum io_reply {
 	GOOD_IO, SHORT_IO, SHORT_ADDITIONAL, LARGE_DISK, ZERO_SIZE, PROTECTED_DISK, SENSE,
 	CHECK_ONLY, DESC_SENSE, SHORT_DESC, SHORT_HEADER, FULL_OVERRUN, UNKNOWN_SENSE,
-	NO_LUN, BUSY_IO, VSTOR_ERROR, OVERRUN, BAD_SENSE, BAD_SRB, OLD_IO, NO_IO
+	NO_LUN, BUSY_IO, VSTOR_ERROR, OVERRUN, BAD_SENSE, BAD_SRB, OLD_IO, NO_IO,
+	NOTIFY_BURST, NOTIFY_ONLY
 };
 
 enum { FRAMES = 33, OFFSET = FRAME - 3, MAX_IO = 128 * 1024 };
@@ -59,6 +60,28 @@ write_byte(unsigned i)
 	return (uint8_t)(0x6d + 13 * i + i / FRAME);
 }
 
+/* Only the first packet in a burst signals the receiver. The VMBus
+ * header and VSTOR operation are distinct, even when both equal 11. */
+static void
+post_notice(struct storage_peer *host, unsigned type, unsigned op, uint64_t id,
+    bool truncated)
+{
+	uint8_t packet[80] = { 0 };
+	unsigned length = host->accepted >= 0x0501 ? 80 : 64;
+	bool empty = vmbus_txbr_empty(&host->tx);
+	struct iovec iov;
+	boolean_t signal;
+
+	put(packet, 0x00020000 | type);
+	put(packet + 4, length / 8);
+	memcpy(packet + 8, &id, sizeof(id));
+	put(packet + 16, op);
+	iov.iov_base = (char *)packet;
+	iov.iov_len = truncated ? length - 8 : length;
+	CHECK(vmbus_txbr_write(&host->tx, &iov, 1, &signal) == 0);
+	CHECK(!!signal == empty);
+}
+
 static int
 scsi_step(void *arg)
 {
@@ -80,6 +103,12 @@ scsi_step(void *arg)
 	CHECK(count <= FRAMES && actual <= MAX_IO);
 	hlen = no_data ? 16 : 32 + 8 * count;
 	CHECK(vmbus_rxbr_available(&host->rx) == hlen + size + 8);
+	if (disk->reply == NOTIFY_ONLY) {
+		/* Leave the request in place until the second wait. */
+		post_notice(host, 6, 2, 0, false);
+		disk->reply = GOOD_IO;
+		return 0;
+	}
 	CHECK(vmbus_rxbr_read(&host->rx, packet, hlen + size, 0, &signal) == 0);
 	CHECK(word(packet) == ((no_data ? 6 : 9) | ((hlen / 8) << 16)));
 	CHECK(word(packet + 4) == (0x10000 | ((hlen + size) / 8)));
@@ -243,11 +272,60 @@ scsi_step(void *arg)
 	}
 	if (!data_out && !no_data)
 		transfer(disk, packet, data, actual, false);
+	if (disk->reply == NOTIFY_BURST) {
+		post_notice(host, 6, 11, 0, false);	/* ENUMERATE_BUS */
+		post_notice(host, 6, 2, 0, false);	/* REMOVEDEVICE */
+	}
 	put(reply + 40, actual + (disk->reply == OVERRUN));
 	iov.iov_base = (char *)reply;
 	iov.iov_len = 16 + size;
-	CHECK(vmbus_txbr_write(&host->tx, &iov, 1, &signal) == 0 && signal);
+	CHECK(vmbus_txbr_write(&host->tx, &iov, 1, &signal) == 0);
+	CHECK(!!signal == (disk->reply != NOTIFY_BURST));
+	if (disk->reply == NOTIFY_BURST)
+		post_notice(host, 6, 11, 0, false);	/* follows the completion */
 	return 0;
+}
+
+static void
+exercise_notices(struct storvsc_softc *sc, struct scsi_peer *disk,
+    const struct storvsc_lun *dev)
+{
+	static const uint8_t ready[6] = { 0 };
+	struct storage_peer *host = disk->host;
+	struct storvsc_result result;
+	uint64_t id = sc->hs_xactid;
+
+	CHECK(!sc->hs_rescan && !hv_storvsc_poll(sc));
+	/* The host can signal a configuration change without a command. */
+	post_notice(host, 6, 11, 0, false);
+	post_notice(host, 6, 11, 0, false);
+	post_notice(host, 6, 2, 0, false);
+	CHECK(!hv_storvsc_poll(sc) && sc->hs_rescan == 1);
+	CHECK(vmbus_txbr_empty(&host->tx) && vmbus_rxbr_empty(&host->rx));
+	CHECK(!hv_storvsc_poll(sc) && sc->hs_rescan == 1 && sc->hs_xactid == id);
+	sc->hs_rescan = 0;
+
+	/* Drain through the matching completion without waiting twice for
+	 * one signal. The trailing notice belongs to the idle consumer. */
+	disk->cdb = ready;
+	disk->length = 0;
+	disk->reply = NOTIFY_BURST;
+	CHECK(!hv_storvsc_test_unit_ready(sc, dev, &result));
+	CHECK(result.srb_status == 1 && !result.scsi_status && !result.transferred);
+	CHECK(sc->hs_xactid == id + 1 && sc->hs_rescan == 1);
+	CHECK(!vmbus_txbr_empty(&host->tx) && vmbus_rxbr_empty(&host->rx));
+	sc->hs_rescan = 0;
+	CHECK(!hv_storvsc_poll(sc) && sc->hs_rescan == 1);
+	CHECK(vmbus_txbr_empty(&host->tx) && sc->hs_xactid == id + 1);
+	sc->hs_rescan = 0;
+
+	/* A notice with no completion requires another wait,
+	 * never another SCSI command or transaction ID. */
+	disk->reply = NOTIFY_ONLY;
+	CHECK(!hv_storvsc_test_unit_ready(sc, dev, &result));
+	CHECK(result.srb_status == 1 && sc->hs_rescan == 1 && sc->hs_xactid == id + 2);
+	CHECK(vmbus_txbr_empty(&host->tx) && vmbus_rxbr_empty(&host->rx));
+	sc->hs_rescan = 0;
 }
 
 static void
@@ -568,6 +646,7 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 	CHECK(io.offset == OFFSET && io.page_count == FRAMES);
 	sc->hs_wait = scsi_step;
 	sc->hs_wait_arg = &disk;
+	exercise_notices(sc, &disk, &dev);
 
 	for (disk.lun = 0; disk.lun <= 1; disk.lun++) {
 		dev.lun = disk.lun;
@@ -739,9 +818,40 @@ bad_flush(struct storvsc_softc *sc, struct storage_peer *host)
 	sc->hs_wait_arg = host;
 }
 
+enum final_test {
+	NORMAL_CLOSE, BAD_FLUSH, UNKNOWN_NOTICE, SHORT_NOTICE, TAGGED_NOTICE, IDLE_COMPLETION
+};
+
+static void
+bad_notice(struct storvsc_softc *sc, struct storage_peer *host, enum final_test test)
+{
+	uint64_t id = sc->hs_xactid;
+
+	switch (test) {
+	case UNKNOWN_NOTICE:
+		post_notice(host, 6, 0xff, 0, false);
+		break;
+	case SHORT_NOTICE:
+		post_notice(host, 6, 11, 0, true);
+		break;
+	case TAGGED_NOTICE:
+		post_notice(host, 6, 2, id, false);
+		break;
+	case IDLE_COMPLETION:
+		post_notice(host, 11, 1, id, false);
+		break;
+	default:
+		CHECK(0);
+	}
+	CHECK(hv_storvsc_poll(sc) == EIO);
+	CHECK(!sc->hs_chan->ch_opened && !sc->hs_rescan && sc->hs_xactid == id);
+	CHECK(sc->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION);
+	CHECK(hv_storvsc_poll(sc) == EINVAL);
+}
+
 static void
 exercise_connection(struct storvsc_softc *sc, unsigned version, unsigned queries,
-    enum response response, int expected, unsigned calls, bool malformed_flush)
+    enum response response, int expected, unsigned calls, enum final_test test)
 {
 	struct vmbus_softc bus = { 0 };
 	struct vmbus_channel ch = { 0 };
@@ -804,8 +914,10 @@ exercise_connection(struct storvsc_softc *sc, unsigned version, unsigned queries
 		CHECK((uint32_t)props->unique_id == 0x76543210);
 		if (response == TEST_SCSI)
 			exercise_scsi(sc, &host, &control);
-		else if (malformed_flush)
+		else if (test == BAD_FLUSH)
 			bad_flush(sc, &host);
+		else if (test != NORMAL_CLOSE)
+			bad_notice(sc, &host, test);
 		else
 			CHECK(vmbus_chan_close_direct(&ch) == 0);
 	} else {
@@ -835,7 +947,7 @@ static void
 exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
     enum response response, int expected, unsigned calls)
 {
-	exercise_connection(sc, version, queries, response, expected, calls, false);
+	exercise_connection(sc, version, queries, response, expected, calls, NORMAL_CLOSE);
 }
 
 int
@@ -856,9 +968,14 @@ main(void)
 	puts("PASS  33-frame reads, transfer limits, sense and failed completions");
 	puts("PASS  WRITE(10) data-out, 33-frame payload, limits, write protection and short completion");
 	puts("PASS  READ CAPACITY(16), READ(16) and WRITE(16), high LBAs, FUA and overflow checks");
-	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, true);
-	exercise_connection(&sc, 0x0200, 5, ACCEPT, 0, 8, true);
+	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, BAD_FLUSH);
+	exercise_connection(&sc, 0x0200, 5, ACCEPT, 0, 8, BAD_FLUSH);
 	puts("PASS  SYNCHRONIZE CACHE(10), FUA reads and writes, cache errors and no silent retries");
+	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, UNKNOWN_NOTICE);
+	exercise_connection(&sc, 0x0501, 3, ACCEPT, 0, 6, TAGGED_NOTICE);
+	exercise_connection(&sc, 0x0402, 4, ACCEPT, 0, 7, SHORT_NOTICE);
+	exercise_connection(&sc, 0x0200, 5, ACCEPT, 0, 8, IDLE_COMPLETION);
+	puts("PASS  ENUMERATE_BUS and REMOVEDEVICE, idle and interleaved notices, malformed packets");
 
 	exercise(&sc, 0, 5, ACCEPT, EINVAL, 6);
 	exercise(&sc, 0x0602, 0, REJECT_BEGIN, EIO, 1);

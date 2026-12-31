@@ -8,7 +8,9 @@
 #include "hyperv_busdma.h"
 #include "disk_test.h"
 
-enum disk_command { PEER_RW, PEER_FLUSH, PEER_TUR, PEER_SENSE, PEER_RC10, PEER_RC16 };
+enum disk_command {
+	PEER_RW, PEER_FLUSH, PEER_TUR, PEER_SENSE, PEER_RC10, PEER_RC16, PEER_INQUIRY
+};
 
 struct disk_request {
 	unsigned target, lun, sector;
@@ -24,7 +26,7 @@ enum { DISK_FRAMES = 33 };
 struct disk_peer {
 	/* Include sense retrieval, readiness and capacity probes. */
 	struct disk_request request[12];
-	unsigned count, calls;
+	unsigned count, calls, notify;
 	uint64_t first;
 	uint32_t bytes;
 	uint8_t image[DISK_FRAMES * FRAME];
@@ -148,6 +150,25 @@ disk_capacity_reply(const struct disk_request *req, uint8_t *data, unsigned byte
 		data[width + 3 - i] = (uint8_t)(req->sector >> (8 * i));
 }
 
+/* An unsolicited in-band packet has no completion flag or transaction ID.
+ * Only the first packet on an empty ring needs a signal. */
+static void
+disk_notify(struct storage_peer *storage, unsigned op)
+{
+	uint8_t packet[80] = { 0 };
+	struct iovec iov;
+	boolean_t signal;
+	bool empty = vmbus_txbr_empty(&storage->tx);
+
+	CHECK(storage->accepted && !storage->next && (op == 11 || op == 2));
+	iov.iov_base = (char *)packet;
+	iov.iov_len = storage->accepted >= 0x0501 ? 80 : 64;
+	put(packet, 0x00020006);
+	put(packet + 4, iov.iov_len / 8);
+	put(packet + 16, op);
+	CHECK(vmbus_txbr_write(&storage->tx, &iov, 1, &signal) == 0 && !!signal == empty);
+}
+
 static void
 disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *control)
 {
@@ -161,7 +182,8 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		{ 6, 0, { 0 } },
 		{ 6, 18, { 3, 0, 0, 0, 18 } },
 		{ 10, 8, { 0x25 } },
-		{ 16, 32, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } }
+		{ 16, 32, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } },
+		{ 6, 36, { 0x12, 0, 0, 0, 36 } }
 	};
 	const struct disk_request *req;
 	uint8_t packet[32 + 8 * DISK_FRAMES + 64], reply[80] = { 0 };
@@ -293,7 +315,18 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		bytes = 0;
 		break;
 	case DISK_OK:
-		if (req->command == PEER_RC10 || req->command == PEER_RC16)
+		if (req->command == PEER_INQUIRY) {
+			if (!req->blocks) {
+				reply[30] = 8;	/* SRB_STATUS_NO_DEVICE */
+				bytes = 0;
+				break;
+			}
+			memset(data, 0, bytes);
+			data[2] = 6;
+			data[3] = 2;
+			data[4] = 31;
+			memcpy(data + 8, "Msft    Virtual Disk    1.0 ", 28);
+		} else if (req->command == PEER_RC10 || req->command == PEER_RC16)
 			disk_capacity_reply(req, data, bytes);
 		else if (req->command == PEER_SENSE)
 			bytes = disk_condition(req, reply, data, 0, 0, 0);
@@ -309,7 +342,13 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 	put(reply + 40, bytes);
 	iov.iov_base = (char *)reply;
 	iov.iov_len = 16 + size;
-	CHECK(vmbus_txbr_write(&storage->tx, &iov, 1, &signal) == 0 && signal);
+	if (peer->notify) {
+		CHECK(vmbus_txbr_empty(&storage->tx));
+		disk_notify(storage, peer->notify);
+	}
+	CHECK(vmbus_txbr_write(&storage->tx, &iov, 1, &signal) == 0);
+	CHECK(!!signal == !peer->notify);
+	peer->notify = 0;
 }
 
 #endif /* DISK_PEER_H */

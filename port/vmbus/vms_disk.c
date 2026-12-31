@@ -2,7 +2,7 @@
  * Copyright (c) 2026, gdwnldsKSC
  */
 
-/* One boot-time scan. The executive creates and links the unit slots.
+/* Boot-time discovery and notification-driven rescans. The executive creates and links the unit slots.
  * Never acquire the I/O database mutex or edit its lists at fork IPL. */
 #include "vms_disk.h"
 #include <dcdef.h>
@@ -11,6 +11,7 @@
 
 #define UNIT_PRESENT 1U
 #define LUN_PRESENT  2U
+#define UNIT_BINDING 4U
 #define INQUIRY_BYTES 36U
 
 static bool
@@ -70,33 +71,17 @@ invalidate(struct hv_unit *unit)
 	geometry(unit);
 }
 
-/* The fork and the unit-init callback can arrive in either order. Only
- * the second arrival may bind the disk. The binding is permanent. */
 static void
-arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
+publish(struct hv_disks *set, struct hv_slot *slot)
 {
-	struct hv_unit *unit;
-	UCB *ucb;
-	uint32_t old;
+	struct hv_unit *unit = slot->unit;
+	UCB *ucb = (UCB *)unit;
 
-	mb();
-	old = __ATOMIC_OR_LONG(&slot->state, flag);
-	if (old != (flag == UNIT_PRESENT ? LUN_PRESENT : UNIT_PRESENT))
-		return;
-	mb();
-	unit = slot->unit;
-	ucb = (UCB *)unit;
-	/* Recheck the original unit after the asynchronous scan. A later
-	 * valid delivery can retry without replaying discovery. */
-	if (!atomic_load_acq_32(&set->enabled) ||
-	    !available(set, ucb, 1 + (slot - set->slot)) ||
-	    ucb->ucb$b_devclass != DC$_MISC) {
-		vmbus_clear_bits(&slot->state, UNIT_PRESENT);
-		return;
+	if (unit->lun == NULL) {
+		unit->generation = 0;
+		unit->lun = &slot->lun;
 	}
-	unit->lun = &slot->lun;
 	unit->disk.ucb$l_maxbcnt = set->max_transfer;
-	unit->generation = 0;
 	geometry(unit);
 	ucb->ucb$w_devbufsiz = VMS_BLOCK;
 	ucb->ucb$b_devtype = DT$_GENERIC_DK;
@@ -104,9 +89,14 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 	    DEV$M_SHR | DEV$M_IDV;
 	/* Advertise output only for direct-access disks. Preserve any
 	 * existing software write lock set during configuration. */
-	if (unit->lun->type == 0)
+	if (unit->lun->type == 0) {
+		if (slot->optical_lock)
+			ucb->ucb$l_devchar &= ~DEV$M_SWL;
+		slot->optical_lock = false;
 		ucb->ucb$l_devchar |= DEV$M_ODV;
-	else {
+	} else {
+		if (!(ucb->ucb$l_devchar & DEV$M_SWL))
+			slot->optical_lock = true;
 		ucb->ucb$l_devchar &= ~DEV$M_ODV;
 		ucb->ucb$l_devchar |= DEV$M_SWL;
 	}
@@ -118,6 +108,32 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 	mb();
 	if (!atomic_load_acq_32(&set->enabled))
 		offline(ucb);
+}
+
+/* The executive can deliver a new UCB before or after the scan.
+ * Only the second arrival publishes the disk. */
+static void
+arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
+{
+	struct hv_unit *unit;
+	UCB *ucb;
+	uint32_t old;
+
+	mb();
+	old = __ATOMIC_OR_LONG(&slot->state, flag);
+	if ((old & (UNIT_PRESENT | LUN_PRESENT)) !=
+	    (flag == UNIT_PRESENT ? LUN_PRESENT : UNIT_PRESENT))
+		return;
+	mb();
+	unit = slot->unit;
+	ucb = (UCB *)unit;
+	if (!atomic_load_acq_32(&set->enabled) ||
+	    !available(set, ucb, 1 + (slot - set->slot)) ||
+	    ucb->ucb$b_devclass != DC$_MISC) {
+		vmbus_clear_bits(&slot->state, UNIT_PRESENT);
+		return;
+	}
+	publish(set, slot);
 }
 
 /* Called during serialized configuration, never with a borrowed UCB. */
@@ -141,7 +157,9 @@ hv_disk_unit(struct hv_disks *set, UCB *ucb)
 		slot->unit = unit;
 	} else if (slot->unit != unit)
 		return (SS$_DEVOFFLINE);
+	__ATOMIC_OR_LONG(&slot->state, UNIT_BINDING);
 	arrive(set, slot, UNIT_PRESENT);
+	vmbus_clear_bits(&slot->state, UNIT_BINDING);
 	return (SS$_NORMAL);
 }
 
@@ -212,27 +230,34 @@ unready(const struct storvsc_result *r)
 /* Leave an invalidated primary and its DMA mapping resident. The
  * host might still be using it. Media changes invalidate only that LUN
  * because we cannot safely reuse the original capacity for new media. */
+void
+hv_disk_shutdown(struct hv_disks *set)
+{
+	unsigned i;
+
+	atomic_store_rel_32(&set->enabled, 0);
+	mb();
+	for (i = 0; i < HV_DISKS; i++) {
+		struct hv_slot *slot = &set->slot[i];
+
+		if (slot->unit && slot->unit->lun == &slot->lun)
+			offline((UCB *)slot->unit);
+	}
+}
+
 static int
 completion_error(struct hv_disks *set, struct hv_unit *unit,
     const struct storvsc_result *result, int error)
 {
-	unsigned i;
-
 	if (error == EISCONN ||
 	    set->storage->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION) {
-		atomic_store_rel_32(&set->enabled, 0);
-		mb();
-		for (i = 0; i < HV_DISKS; i++) {
-			struct hv_slot *slot = &set->slot[i];
-
-			if (slot->unit && slot->unit->lun == &slot->lun)
-				offline((UCB *)slot->unit);
-		}
+		hv_disk_shutdown(set);
 	} else if (sense_is(result, 7, 0x27, -1)) {
 		/* Current DATA PROTECT, all write-protection qualifiers. */
 		((UCB *)unit)->ucb$l_devchar |= DEV$M_SWL;
 		return (SS$_WRITLCK);
 	} else if (error == ENXIO || sense_is(result, 5, 0x25, 0)) {
+		invalidate(unit);
 		offline((UCB *)unit);
 		return (SS$_DEVOFFLINE);
 	} else if (unready(result) || sense_is(result, 0, 0, 0) ||
@@ -334,18 +359,21 @@ hv_disk_packack(struct hv_disks *set, struct hv_unit *unit)
 }
 
 static int
-probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *io)
+probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *io,
+    const struct hyperv_dma *dma)
 {
+	struct hv_slot *slot = &set->slot[set->next];
 	struct storvsc_lun dev = { 0 };
 	int error;
 
+	slot->detected = slot->uncertain = false;
 	/* As in FreeBSD create_storvsc_request, the first adapter and its
 	 * registered SCSI bus supply port and path zero. Walk sparse targets. */
 	dev.target_id = set->next / HV_LUNS;
 	dev.lun = set->next % HV_LUNS;
 	memset(io->data, 0, INQUIRY_BYTES);
 	error = hv_storvsc_inquiry(stor, &dev, io);
-	error = resolve_sense(stor, &dev, &set->probe, &io->result, error);
+	error = resolve_sense(stor, &dev, dma, &io->result, error);
 	if (error == ENXIO || (error == EIO && sense_is(&io->result, 5, 0x25, 0)))
 		return (0);
 	if (error)
@@ -354,7 +382,8 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 		set->unsupported++;
 		return (0);
 	}
-	error = read_media(stor, &dev, &set->probe, io, true);
+	/* Do not consume UNIT ATTENTION on behalf of a bound volume. */
+	error = read_media(stor, &dev, dma, io, !slot->present);
 	if (stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
 		return (error ? error : EIO);
 	/* A device may disappear between INQUIRY and the next command. */
@@ -369,55 +398,132 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 		return (0);
 	} else if (error)
 		return (error);
-	set->slot[set->next].lun = dev;
-	set->slot[set->next].present = true;
+	slot->candidate = dev;
+	slot->detected = true;
 	set->found++;
 	return (0);
 }
 
-/* Process at most one batch per fork. The probe page is reused only after
- * a matching completion. No UCB is published until the last address. */
+static bool
+same_drive(const struct storvsc_lun *a, const struct storvsc_lun *b)
+{
+	return (a->type == b->type && a->removable == b->removable &&
+	    !memcmp(a->vendor, b->vendor, sizeof(a->vendor)) &&
+	    !memcmp(a->product, b->product, sizeof(a->product)) &&
+	    !memcmp(a->revision, b->revision, sizeof(a->revision)));
+}
+
+/* The slot and its fork stay at the same address even after removal.
+ * An outstanding IRP still owns that fork and must complete exactly once.
+ * Never reset a bound unit's generation or silently replace a mount. */
+static bool
+reconcile(struct hv_disks *set, struct hv_slot *slot)
+{
+	struct hv_unit *unit;
+	struct storvsc_lun *dev = &slot->candidate;
+	UCB *ucb;
+	unsigned n = 1 + (slot - set->slot);
+
+	/* Close the late-unit handshake before changing its source. A unit
+	 * already consuming it at power IPL finishes before the next fork. */
+	if (vmbus_clear_bits(&slot->state, LUN_PRESENT) & UNIT_BINDING)
+		return (false);
+	mb();
+	unit = slot->unit;
+	if (unit == NULL || unit->lun != &slot->lun) {
+		slot->present = slot->detected;
+		if (slot->present) {
+			slot->lun = *dev;
+			arrive(set, slot, LUN_PRESENT);
+		}
+		return (true);
+	}
+
+	ucb = (UCB *)unit;
+	if (ucb->ucb$w_unit != n || ucb->ucb$w_size < sizeof(*unit) ||
+	    ucb->ucb$l_ddb != set->ddb || ucb->ucb$l_crb != set->crb ||
+	    ucb->ucb$b_devclass != DC$_DISK)
+		return (true);
+	if (slot->uncertain) {
+		/* An inconclusive probe cannot confirm removal or identity. */
+		invalidate(unit);
+		return (true);
+	}
+	if (slot->detected && slot->present && ucb->ucb$v_online &&
+	    same_drive(&slot->lun, dev)) {
+		if (slot->lun.blocks != dev->blocks || slot->lun.block_size != dev->block_size) {
+			invalidate(unit);
+			if (!(ucb->ucb$l_devchar & DEV$M_MNT)) {
+				slot->lun = *dev;
+				geometry(unit);
+			}
+		}
+		return (true);
+	}
+	if (slot->present || ucb->ucb$v_online) {
+		invalidate(unit);
+		offline(ucb);
+		slot->present = false;
+	}
+	if (slot->detected && available(set, ucb, n)) {
+		slot->lun = *dev;
+		slot->present = true;
+		publish(set, slot);
+	}
+	return (true);
+}
+
+/* One batch per fork. The boot probe has its own page. Later scans
+ * borrow the worker's idle data mapping, even on an initially empty bus.
+ * Publish only after the final probe on a still-connected channel. */
 int
 hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 {
 	struct storvsc_io io = { 0 };
+	bool boot = set->storage == NULL;
+	const struct hyperv_dma *dma = boot ? &set->probe : &set->data;
 	unsigned i;
 	int error;
 
-	if (set->next >= HV_DISKS)
+	if (set->commit == HV_DISKS)
 		return (EBUSY);
 	if (!set->next) {
-		error = hyperv_dma_alloc(&set->probe, VMBUS_PAGE_SIZE);
-		if (error)
-			return (error);
-		set->max_transfer = stor->hs_props.max_transfer_bytes;
-		if (set->max_transfer > HV_MAX_IO)
-			set->max_transfer = HV_MAX_IO;
-		set->max_transfer &= ~(VMS_BLOCK - 1);
+		set->found = set->unsupported = set->empty = 0;
+		if (boot) {
+			error = hyperv_dma_alloc(&set->probe, VMBUS_PAGE_SIZE);
+			if (error)
+				return (error);
+			set->max_transfer = stor->hs_props.max_transfer_bytes;
+			if (set->max_transfer > HV_MAX_IO)
+				set->max_transfer = HV_MAX_IO;
+			set->max_transfer &= ~(VMS_BLOCK - 1);
+		}
 	}
-	error = hyperv_dma_io(&set->probe, 0, INQUIRY_BYTES, &io);
+	error = hyperv_dma_io(dma, 0, INQUIRY_BYTES, &io);
 	if (error)
 		return (error);
 	for (i = 0; i < HV_SCAN_BATCH && set->next < HV_DISKS; i++, set->next++) {
-		error = probe_one(set, stor, &io);
-		if (error)
-			return (error);
+		error = probe_one(set, stor, &io, dma);
+		if (stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
+			return (error ? error : EIO);
+		if (error) {
+			if (boot || error == EISCONN)
+				return (error);
+			set->slot[set->next].uncertain = true;
+		}
 	}
-	if (set->next == HV_DISKS) {
+	if (set->next < HV_DISKS)
+		return (0);
+	if (boot) {
 		hyperv_dma_free(&set->probe);
-		if (!set->found)
-			return (0);
-		/* One primary channel, one outstanding command. Allow one
-		 * extra frame for the two edges of an unaligned request. */
 		error = hyperv_dma_alloc(&set->data, HV_MAX_IO + VMBUS_PAGE_SIZE);
 		if (error)
 			return (error);
 		set->storage = stor;
 		atomic_store_rel_32(&set->enabled, 1);
-		for (i = 0; i < HV_DISKS; i++)
-			if (set->slot[i].present)
-				arrive(set, &set->slot[i], LUN_PRESENT);
 	}
+	while (set->commit < HV_DISKS && reconcile(set, &set->slot[set->commit]))
+		set->commit++;
 	return (0);
 }
 
@@ -438,5 +544,5 @@ hv_disk_abort(struct hv_disks *set)
 		set->slot[i].present = false;
 		memset(&set->slot[i].lun, 0, sizeof(set->slot[i].lun));
 	}
-	set->next = set->found = set->unsupported = set->empty = 0;
+	set->next = set->commit = set->found = set->unsupported = set->empty = 0;
 }

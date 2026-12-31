@@ -165,6 +165,8 @@ flush_disk(struct hv_disks *set, struct hv_unit *unit)
 
 	if (unit->lun->type != 0)
 		return (SS$_ILLIOFUNC);
+	if (hv_rescan_needed())
+		return (SS$_VOLINV);
 	error = hv_storvsc_sync_cache_10(set->storage, unit->lun, &result);
 	if (!error)
 		return (SS$_NORMAL);
@@ -185,6 +187,10 @@ command(struct hv_disks *set, struct hv_unit *unit, uint64_t first,
 	bool wide;
 	int error;
 
+	/* An intervening hint may refer to this LUN. Do not continue a
+	 * split transfer or commit a staged edge write across the hint. */
+	if (hv_rescan_needed())
+		return (SS$_VOLINV);
 	if (!blocks || length % bs || hyperv_dma_io(&set->data, offset, length, &io))
 		return (SS$_DRVERR);
 	/* Check the last native sector as well as the first, per chunk. */
@@ -284,19 +290,23 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 	IRP *irp = ucb->ucb$l_irp;
 	struct hv_disks *set;
 	uint64_t lbn;
-	bool writing;
+	bool writing, ready;
 	int status, moved = 0;
 
 	if (irp == NULL || irp != (IRP *)(intptr_t)fr3)
 		return;
 	set = hv_qio_target(ucb);
+	ready = set != NULL && !ucb->ucb$v_cancel && hv_qio_ready();
 	if (ucb->ucb$v_cancel)
 		status = SS$_CANCEL;
-	else if (set == NULL || !hv_qio_ready())
+	else if (!ready)
 		status = SS$_DEVOFFLINE;
 	else if (irp->irp$q_media != atomic_load_acq_32(&slot->unit->generation))
 		status = SS$_VOLINV;
-	else if (irp->irp$l_func == IO$_FLUSH)
+	else if (hv_rescan_needed()) {
+		slot->held = irp;
+		return;
+	} else if (irp->irp$l_func == IO$_FLUSH)
 		status = ucb->ucb$v_valid ? flush_disk(set, slot->unit) : SS$_VOLINV;
 	else if (irp->irp$l_func == IO$_PACKACK)
 		status = hv_disk_packack(set, slot->unit);
@@ -321,6 +331,8 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 		if (status == SS$_NORMAL && writing && flush_after(irp))
 			status = flush_disk(set, slot->unit);
 	}
+	if (ready)
+		hv_rescan_needed();
 	/* The disk IOSB has a 32-bit byte count starting at byte two.
 	 * REQCOM may immediately start another IRP on this same slot. */
 	ioc_std$reqcom((status & 0xffffU) | ((uint32_t)moved << 16),

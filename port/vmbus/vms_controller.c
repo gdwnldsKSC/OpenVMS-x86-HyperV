@@ -44,7 +44,9 @@ struct hv_controller {
 	bool scanning;
 	DDB *ddb;
 	UCB *unit;
-	FKB fork;
+	FKB fork, refresh;
+	volatile uint32_t armed, scheduled, retry;
+	bool refreshing;
 	volatile uint32_t busy;
 	int error;
 	bool ready;
@@ -107,6 +109,115 @@ connected(struct hv_controller *sc, IDB *idb, DDB *ddb, CRB *crb)
 	    vms_irq_installed(&sc->irq));
 }
 
+/* The VMBus handler already claimed the channel event. At device IPL
+ * signal the synchronous waiter and queue at most one local IOLOCK8 fork.
+ * The ISR never reads the primary ring or touches a disk UCB. */
+static void
+schedule_rescan(struct hv_controller *sc)
+{
+	if (atomic_load_acq_32(&sc->armed) && atomic_load_acq_32(&sc->disks.enabled) &&
+	    !__ATOMIC_OR_LONG(&sc->scheduled, 1))
+		queue_fork(0, 0, &sc->refresh);
+}
+
+void
+hv_notify(void *arg)
+{
+	struct hv_controller *sc = &hv_controller;
+	struct vms_irq *irq = arg;
+
+	atomic_store_rel_32(&irq->wake, 1);
+	if (atomic_load_acq_32(&sc->platform.intr.pending) & VMBUS_INTR_CHANNEL)
+		schedule_rescan(sc);
+}
+
+/* Called only by the serialized VP 0 worker, between requests. The
+ * command waiter may already have consumed the unsolicited packet.
+ * Conversely a second packet may follow a completion on the same edge. */
+bool
+hv_rescan_needed(void)
+{
+	struct hv_controller *sc = &hv_controller;
+
+	if (!atomic_load_acq_32(&sc->armed) || !atomic_load_acq_32(&sc->disks.enabled))
+		return (false);
+	if (sc->refreshing || sc->children.storage.hs_rescan ||
+	    !vmbus_rxbr_empty(&sc->children.channel.ch_rxbr)) {
+		schedule_rescan(sc);
+		return (true);
+	}
+	return (false);
+}
+
+void
+hv_rescan(int64 fr3, int64 fr4, FKB *fork)
+{
+	struct hv_controller *sc = &hv_controller;
+	struct hv_disks *set = &sc->disks;
+	struct storvsc_softc *stor = &sc->children.storage;
+	unsigned i;
+
+	if (fork != &sc->refresh || !atomic_load_acq_32(&sc->scheduled))
+		return;
+	if (!atomic_load_acq_32(&set->enabled))
+		goto done;
+	if (!hv_qio_ready()) {
+		/* No ring access on the wrong VP or while power is changing.
+		 * Re-arm the next edge and permit a unit-init retry. */
+		atomic_store_rel_32(&sc->retry, 1);
+		vmbus_clear_bits(&sc->platform.intr.pending, VMBUS_INTR_CHANNEL);
+		goto done;
+	}
+	atomic_store_rel_32(&sc->retry, 0);
+	vmbus_clear_bits(&sc->platform.intr.pending, VMBUS_INTR_CHANNEL);
+	sc->error = hv_storvsc_poll(stor);
+	if (sc->error)
+		goto failed;
+	/* Idle drain is bounded. Leave a burst on the ring for another
+	 * fork before posting any SCSI command that needs a completion. */
+	if (!vmbus_rxbr_empty(&sc->children.channel.ch_rxbr))
+		goto again;
+	if (!sc->refreshing && stor->hs_rescan) {
+		stor->hs_rescan = 0;
+		set->next = set->commit = 0;
+		sc->refreshing = true;
+	}
+	if (sc->refreshing) {
+		sc->error = hv_disk_scan(set, stor);
+		if (sc->error)
+			goto failed;
+		sc->refreshing = set->commit != HV_DISKS;
+	}
+again:
+	/* Reopen the gate before rechecking. An edge arriving during a
+	 * scan either enqueues this fork or is observed below. */
+	atomic_store_rel_32(&sc->scheduled, 0);
+	mb();
+	if (hv_rescan_needed())
+		return;
+	if (atomic_load_acq_32(&sc->platform.intr.pending) & VMBUS_INTR_CHANNEL)
+		schedule_rescan(sc);
+	goto resume;
+
+failed:
+	hv_disk_shutdown(set);
+	atomic_store_rel_32(&sc->armed, 0);
+done:
+	atomic_store_rel_32(&sc->scheduled, 0);
+resume:
+	/* Re-enter START to recheck ownership, cancellation and generation.
+	 * An IRP parked here has not issued a command. */
+	for (i = 0; i < HV_DISKS; i++) {
+		struct hv_slot *slot = &set->slot[i];
+		IRP *irp = slot->held;
+
+		if (irp) {
+			slot->held = NULL;
+			hv_qio_start(irp, (UCB *)slot->unit);
+		}
+	}
+}
+
 /* Configuration is serialized by the executive. Never request a second
  * hardware vector after connection or take over another driver's ISR. */
 int
@@ -134,6 +245,11 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 			memset(v, 0, sizeof(*v));
 		return (SS$_DEVOFFLINE);
 	}
+	sc->irq.ops.notify = hv_notify;
+	sc->refresh.fkb$w_size = sizeof(sc->refresh);
+	sc->refresh.fkb$b_type = DYN$C_FRK;
+	sc->refresh.fkb$b_flck = SPL$C_IOLOCK8;
+	sc->refresh.fkb$l_fpc = hv_rescan;
 	sc->disks.ddb = ddb;
 	sc->disks.crb = crb;
 	sc->ddb = ddb;
@@ -215,7 +331,7 @@ hv_start(int64 fr3, int64 fr4, FKB *fork)
 	if (!sc->error && sc->children.attached != NULL) {
 		sc->disks.cpu = current_cpu();
 		sc->error = hv_disk_scan(&sc->disks, &sc->children.storage);
-		if (!sc->error && sc->disks.next < HV_DISKS) {
+		if (!sc->error && sc->disks.commit < HV_DISKS) {
 			/* Keep ownership, yielding the fork lock between batches. */
 			sc->scanning = true;
 			mb();
@@ -227,6 +343,12 @@ hv_start(int64 fr3, int64 fr4, FKB *fork)
 	}
 	sc->scanning = false;
 	sc->ready = sc->error == 0;
+	if (sc->ready && sc->children.attached) {
+		vmbus_clear_bits(&sc->platform.intr.pending, VMBUS_INTR_CHANNEL);
+		atomic_store_rel_32(&sc->armed, 1);
+		mb();
+		hv_rescan_needed();
+	}
 	atomic_store_rel_32(&sc->busy, 0);
 }
 
@@ -250,6 +372,8 @@ hv_unitinit(IDB *idb, UCB *unit)
 		return (SS$_NORMAL);
 	mb();
 	if (sc->ready) {
+		if (atomic_load_acq_32(&sc->retry))
+			schedule_rescan(sc);
 		atomic_store_rel_32(&sc->busy, 0);
 		return (SS$_NORMAL);
 	}

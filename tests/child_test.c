@@ -22,6 +22,11 @@ static struct {
 	struct storage_peer storage;
 	struct lun_peer lun;
 	struct disk_peer disk;
+	struct {
+		bool armed;
+		unsigned mask, index;
+		enum disk_command phase;
+	} scan;
 	bool probing;
 	enum scenario scenario;
 	unsigned allocations, frees, contacts, unloads, extra;
@@ -170,6 +175,79 @@ poll_peer(void *arg)
 	*slot() = msg;
 }
 
+/* Raise only the selected channel's event bit. The controller test
+ * controls when the interrupt arrives, including coalesced events. */
+void
+child_notify(unsigned op)
+{
+	volatile uint32_t *flags = host.t->event.vaddr;
+
+	CHECK(host.t->owner->event_id == RELID);
+	disk_notify(&host.storage, op);
+	flags += VMBUS_SINT_MESSAGE * VMBUS_EVTFLAGS_SIZE / sizeof(*flags);
+	flags[RELID / 32] |= 1U << (RELID % 32);
+}
+
+/* No interrupt here. The synchronous waiter must notice the additional
+ * packet ahead of its completion, even with only one signal. */
+void
+child_during_io(unsigned op)
+{
+	CHECK(host.disk.mapped && !host.disk.notify && (op == 11 || op == 2));
+	host.disk.notify = op;
+}
+
+void
+child_inventory(unsigned mask)
+{
+	CHECK(host.disk.mapped && !host.probing && !host.scan.armed && mask <= 3);
+	host.scan.mask = mask;
+	host.scan.index = 0;
+	host.scan.phase = PEER_INQUIRY;
+	host.scan.armed = true;
+}
+
+void
+child_scanned(void)
+{
+	CHECK(host.scan.armed && host.scan.index == 128 && host.scan.phase == PEER_INQUIRY);
+	CHECK(!host.disk.calls && !host.disk.count && !host.disk.notify);
+	host.scan.armed = false;
+}
+
+/* Runtime probes use the first frame of the existing I/O mapping.
+ * Explicit QIO expectations take precedence between probe batches. */
+static void
+inventory_step(void)
+{
+	struct disk_request *req = &host.disk.request[0];
+	unsigned index = host.scan.index;
+	bool present = index < 2 && (host.scan.mask & (1U << index));
+
+	CHECK(index < 128 && !host.disk.count && !host.disk.calls && !host.disk.notify);
+	memset(req, 0, sizeof(*req));
+	req->command = host.scan.phase;
+	req->target = index / 64;
+	req->lun = index % 64;
+	req->blocks = present ? 4096 : 0;
+	req->sector = 512;
+	req->reply = DISK_OK;
+	if (req->command == PEER_RC10)
+		req->lba = req->blocks - 1;
+	host.disk.count = 1;
+	disk_step(&host.storage, &host.disk, &host.control);
+	CHECK(host.disk.calls == 1);
+	host.disk.count = host.disk.calls = 0;
+	if (present && req->command == PEER_INQUIRY)
+		host.scan.phase = PEER_TUR;
+	else if (req->command == PEER_TUR)
+		host.scan.phase = PEER_RC10;
+	else {
+		host.scan.index++;
+		host.scan.phase = PEER_INQUIRY;
+	}
+}
+
 static uint64_t
 hypercall(void *arg, uint64_t code, uint64_t input)
 {
@@ -183,6 +261,8 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 			CHECK(host_step(&host.storage) == 0);
 		else if (host.probing)
 			CHECK(lun_step(&host.storage, &host.lun) == 0);
+		else if (host.scan.armed && !host.disk.count)
+			inventory_step();
 		else
 			disk_step(&host.storage, &host.disk, &host.control);
 		return (0);
@@ -382,7 +462,7 @@ disk_expect(unsigned target, unsigned lun, bool writing, uint64_t first,
 	uint64_t capacity;
 	uint32_t sector, limit;
 
-	if (target == 0 && lun == 0) {
+	if (target == 0 && (lun == 0 || lun == 1)) {
 		sector = 512;
 		capacity = 4096;
 	} else if (target == 0 && (lun == 4 || lun == 7)) {
@@ -430,6 +510,7 @@ void
 disk_done(unsigned calls)
 {
 	CHECK(host.disk.calls == calls && host.disk.count == calls && !host.control.reply);
+	CHECK(!host.disk.notify);
 	if (host.storage.calls) {
 		CHECK(vmbus_rxbr_empty(&host.storage.rx));
 		CHECK(vmbus_txbr_empty(&host.storage.tx));
