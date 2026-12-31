@@ -6,6 +6,12 @@
 
 #include "hyperv_machdep.h"
 
+#ifdef HV_BOOT_CONTACT
+/* Guest identity on the E9.2-4 compatibility path. The high byte is
+ * the TLFS FreeBSD encoding, not a new vendor assignment. */
+#define HV_CONTACT_ID 0x82000000000d0000ULL
+#endif
+
 struct hypercall_ctx {
 	uint64_t hc_addr, hc_paddr;
 	uint64_t hc_saved, hc_id;

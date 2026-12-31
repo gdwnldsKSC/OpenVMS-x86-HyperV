@@ -68,11 +68,22 @@ struct hyperv_synic {
 	uint64_t saved[4], active[4];
 	unsigned installed;
 	bool ready;
+#ifdef HV_BOOT_CONTACT
+	uint16_t last_status;
+#endif
 };
 
 /* Read-only CPUID check. No MSRs, guest ID changes or hypercalls. */
 bool hyperv_identify(void);
 int vmbus_synic_probe(struct vmbus_transport *, uint64_t, uint64_t);
+
+#ifdef HV_BOOT_CONTACT
+/* Diagnostic contact and unload on VP 0. The caller owns the overlay
+ * and serializes access. Keep all pages until teardown succeeds. */
+int vmbus_masked_probe(struct vmbus_transport *, uint64_t, uint64_t);
+int vmbus_masked_setup(struct hyperv_synic *, struct vmbus_transport *,
+    uint64_t, uint64_t);
+#endif
 
 /*
  * Keep the caller pinned to VP 0 for all operations. Supply a registered

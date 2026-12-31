@@ -65,8 +65,13 @@ hypercall_page_setup(struct hypercall_ctx *ctx, uint64_t va, uint64_t paddr,
 	}
 	if (hc_orig & MSR_HV_HYPERCALL_LOCKED)
 		return (EBUSY);
-	/* OpenVMS uses the proprietary ID format with a nonzero vendor. */
-	if (id == 0 && ((guest_id >> 48) == 0 || (guest_id >> 63) != 0))
+	/* Normal installations require a proprietary ID with a nonzero vendor.
+	 * Only the isolated contact test can use the kit's compatibility ID. */
+	if (id == 0 && ((guest_id >> 48) == 0 || (guest_id >> 63) != 0)
+#ifdef HV_BOOT_CONTACT
+	    && guest_id != HV_CONTACT_ID
+#endif
+	    )
 		return (EINVAL);
 
 	ctx->hc_addr = va;

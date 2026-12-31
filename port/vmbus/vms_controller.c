@@ -29,6 +29,9 @@ extern CPU *vms_test_cpu(void);
 #endif
 extern void queue_fork(int64, int64, FKB *);
 extern uint64_t HV_VMBUS_RDMSR(uint32_t);
+#ifdef HV_BOOT_CONTACT
+extern volatile unsigned int SMP$GL_ACTIVE_CPUS;
+#endif
 
 /* XBUS packs the eight ACPI ID characters into a little-endian quadword. */
 #define MSFT1000_ID 0x303030315446534dULL
@@ -37,7 +40,7 @@ extern uint64_t HV_VMBUS_RDMSR(uint32_t);
 
 struct hv_controller {
 #ifdef HV_BOOT_DIAG
-	/* This binding has no ISR, no disk units and no transport owner. */
+	/* The NOVECTOR diagnostic binding has no ISR or disk units. */
 	BUSARRAYENTRY *probe_bae;
 	CRB *probe_crb;
 	IDB *probe_idb;
@@ -165,7 +168,7 @@ controller_entry(IDB *idb, CRB *crb, bool report)
 #ifdef HV_BOOT_DIAG
 /* The DVD requests NOVECTOR. An XBUS resource can still describe a physical
  * line. Never put that vector in the interrupt or SynIC setup path.
- * A missing backlink is tolerable only for this passive observation. */
+ * A missing backlink is tolerable only for the NOVECTOR diagnostics. */
 static bool
 probe_route(BUSARRAYENTRY *bae, IDB *idb, CRB *crb)
 {
@@ -174,7 +177,12 @@ probe_route(BUSARRAYENTRY *bae, IDB *idb, CRB *crb)
 
 	/* E9.2-4 reports all ones for NOVECTOR while the BAE retains its
 	 * physical SCB offset. Never use the sentinel as an interrupt route. */
+#ifdef HV_BOOT_CONTACT
+	/* Only the exact NOVECTOR state observed on the passive DVD. */
+	offset_ok = offset == UINT32_MAX;
+#else
 	offset_ok = offset == UINT32_MAX || offset == 0 || offset == bae->busarray$l_scb_offset;
+#endif
 	eligible = bae->busarray$l_gsin != 0 && bae->busarray$ps_ioapic != NULL &&
 	    !bae->busarray$v_msi && !bae->busarray$v_msix &&
 	    !bae->busarray$v_int_enabled && !crb->crb$v_shared_queue &&
@@ -209,9 +217,8 @@ probe_valid(struct hv_controller *sc, IDB *idb, UCB *unit, unsigned stage)
 	return (valid);
 }
 
-/* A single VP 0 fork exercises the actual driver mappings. Do not write
- * an MSR, post a message or make a unit available. Report SynIC policy
- * separately so an already enabled SCONTROL cannot hide a mapping error. */
+/* A single VP 0 fork exercises the actual driver mappings. DIAG stops at
+ * the read-only checks. Only CONTACT may attempt a message exchange. */
 void
 hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 {
@@ -226,7 +233,10 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 	if (!probe_valid(sc, sc->probe_idb, sc->unit, 3))
 		goto out;
 	vp = HV_VMBUS_RDMSR(MSR_HV_VP_INDEX);
-	HV_TRACE(WORK, 1, vp, 0);
+#ifdef HV_BOOT_CONTACT
+	t->polls = CONTACT_POLLS;
+#endif
+	HV_TRACE(WORK, 1, vp, t->polls);
 	if (vp != 0)
 		goto out;
 	trace_host();
@@ -251,11 +261,24 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 			if (probe != EBUSY)
 				error = probe;
 		}
-		release = vmbus_dma_free(t);
+#ifdef HV_BOOT_CONTACT
+		if (!error) {
+			sc->probed = true;	/* Never repeat a live exchange. */
+			error = vmbus_boot_contact(&sc->platform, t, &sc->bus,
+			    va, gpa, SMP$GL_ACTIVE_CPUS);
+			trace_host();
+		}
+		if (t->owner != NULL || sc->platform.transport != NULL) {
+			release = EISCONN;	/* Pages can still be visible to the host. */
+		} else
+#endif
+		{
+			release = vmbus_dma_free(t);
+		}
 	}
 	HV_TRACE(PROBED, error, probe, release);
 	/* Never reuse a transport whose cleanup failed. */
-	sc->probed = !error || release != 0;
+	sc->probed = sc->probed || !error || release != 0;
 out:
 	atomic_store_rel_32(&sc->busy, 0);
 }
@@ -458,6 +481,13 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 		HV_TRACE(PREFLIGHT, 1, crb_link(bae, crb), 1);
 		return (SS$_NORMAL);
 	}
+#ifdef HV_BOOT_CONTACT
+	/* A contact DVD must never fall back to the ordinary interrupt path. */
+	if (bae != NULL) {
+		HV_TRACE(REJECT, EBUSY, 0, 0);
+		return (SS$_DEVOFFLINE);
+	}
+#endif
 #endif
 	if (bae == NULL || ddb == NULL || bae->busarray$ps_crb != crb) {
 		HV_TRACE(REJECT, ENXIO, 0, 0);

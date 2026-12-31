@@ -3,10 +3,12 @@ $! Copyright (c) 2026, gdwnldsKSC
 $! Build the executive image in a private directory. Do not load it.
 $ on warning then exit $status
 $ if f$search("[.tests]driver.dir") .eqs. "" then create/directory [.tests.driver]
-$ diag = p1 .eqs. "DIAG"
+$ contact = p1 .eqs. "CONTACT"
+$ diag = (p1 .eqs. "DIAG") .or. contact
 $ if (p1 .nes. "") .and. (.not. diag) then exit 44
 $ defs = "VMBUS_KERNEL"
 $ if diag then defs = "(VMBUS_KERNEL,HV_BOOT_DIAG)"
+$ if contact then defs = "(VMBUS_KERNEL,HV_BOOT_DIAG,HV_BOOT_CONTACT)"
 $ options = "/standard=relaxed/define=" + defs + "/assume=noclean_parameters" + -
     "/instruction=nofloat/pointer_size=32/names=shortened/extern_model=strict_refdef" + -
     "/first_include=[.port.vmbus]vms_resident.h" + -
@@ -75,6 +77,7 @@ $ code = "|DRIVER$INIT_TABLES|HV_STRUCTURE|HV_REINIT|HV_CTRLINIT|HV_UNITINIT|HV_
     "VMBUS_DMA_ALLOC|VMBUS_VMS_START|VMBUS_TRANSPORT_CONNECT|VMBUS_TRANSPORT_DISCONNECT|"
 $ data = "|DRIVER$DPT|DRIVER$DDT|DRIVER$FDT|HV_CONTROLLER|"
 $ if diag then code = code + "HV_BOOT_TRACE|HV_PREFLIGHT|VMS_HYPERCALL_GPA|VMBUS_SYNIC_PROBE|"
+$ if contact then code = code + "VMBUS_BOOT_CONTACT|VMBUS_MASKED_PROBE|VMBUS_MASKED_SETUP|HYPERCALL_PAGE_SETUP|HYPERCALL_DISABLE|"
 $ if diag then data = data + "HV_BOOT_FORMAT|HV_BOOT_IRQS|"
 $ printer = 0
 $ clow = 0
@@ -95,6 +98,7 @@ $ provider = f$element(2," ",line)
 $ if f$locate("DECC$SHR",line) .lt. f$length(line) then goto bad
 $ if f$extract(0,9,name) .eqs. "VMS_TEST_" then goto bad
 $ if (.not. diag) .and. (name .eqs. "HV_BOOT_TRACE") then goto bad
+$ if (.not. contact) .and. (name .eqs. "VMBUS_BOOT_CONTACT") then goto bad
 $ if (name .eqs. "EXE$KPRINTF") .and. (provider .eqs. "SYS$BASE_IMAGE") then printer = 1
 $ if (name .eqs. "IRQ$$GET_NEXT_VECTOR") .and. (provider .eqs. "SYS$PLATFORM_SUPPORT") then allocator = 1
 $ if (name .eqs. "EXE_STD$PRIMITIVE_FORK") .and. (provider .eqs. "SYS$BASE_IMAGE") then fork = 1
@@ -139,7 +143,8 @@ $ if .not. (isolated .and. allocator .and. fork) then goto bad
 $! SYS$DOINIT may itself reference EXE$KPRINTF in an ordinary image.
 $ if diag .and. .not. printer then goto bad
 $ close mapfile
-$ if diag then write sys$output "PASS  HVD5 diagnostic console, resident preflight and trace data"
+$ if diag .and. (.not. contact) then write sys$output "PASS  HVD5 diagnostic console, resident preflight and trace data"
+$ if contact then write sys$output "PASS  HVD6 resident masked contact and cleanup routines"
 $ write sys$output "PASS  resident controller tables, callbacks, fork and transport"
 $ write sys$output "PASS  dedicated 8 KiB resident hypercall page"
 $ exit 1

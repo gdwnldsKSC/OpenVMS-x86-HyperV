@@ -142,6 +142,98 @@ vmbus_synic_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
 	return (0);
 }
 
+#ifdef HV_BOOT_CONTACT
+/* An already enabled SynIC can deliver messages to a masked slot. EOM
+ * polls the queues without assigning a vector. This is message-only:
+ * channel event delivery requires a separate interrupt arrangement. */
+static uint64_t
+masked_post(void *arg, uint64_t code, uint64_t input)
+{
+	struct hyperv_synic *ctx = arg;
+	uint64_t status = 5;	/* HV_STATUS_INVALID_PARAMETER */
+
+	if (code == HYPERCALL_POST_MESSAGE)
+		status = hypercall_md(arg, code, input);
+	ctx->last_status = (uint16_t)status;
+	return (status);
+}
+
+int
+vmbus_masked_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
+{
+	unsigned i;
+	uint64_t sint;
+
+	if (t == NULL || !synic_pages_valid(t, va, gpa))
+		return (EINVAL);
+	if (t->intr != NULL || t->owner != NULL || t->unloading || t->arg != NULL ||
+	    t->hypercall != NULL || t->eom != NULL || t->poll != NULL)
+		return (EBUSY);
+	if (!hyperv_identify() || RDMSR(MSR_HV_VP_INDEX) != 0)
+		return (ENXIO);
+	if (!(RDMSR(MSR_HV_SCONTROL) & MSR_HV_SCTRL_ENABLE) ||
+	    (RDMSR(MSR_HV_SIMP) & MSR_HV_SIMP_ENABLE) ||
+	    (RDMSR(MSR_HV_SIEFP) & MSR_HV_SIEFP_ENABLE))
+		return (EBUSY);
+	for (i = 0; i < 16; ++i) {
+		sint = RDMSR(MSR_HV_SINT0 + i);
+		if (!(sint & MSR_HV_SINT_MASKED) || (sint & (MSR_HV_SINT_VECTOR_MASK |
+		    MSR_HV_SINT_AUTOEOI | MSR_HV_SINT_POLLING)))
+			return (EBUSY);
+	}
+	return (0);
+}
+
+int
+vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
+    uint64_t va, uint64_t gpa)
+{
+	int error;
+	unsigned i;
+
+	if (ctx == NULL)
+		return (EINVAL);
+	if (ctx->transport != NULL || ctx->installed || ctx->ready)
+		return (EBUSY);
+	error = vmbus_masked_probe(t, va, gpa);
+	if (error)
+		return (error);
+	if (!hypercall_enabled(gpa))
+		return (ENXIO);
+
+	ctx->saved[SIMP] = RDMSR(MSR_HV_SIMP);
+	ctx->saved[SIEFP] = RDMSR(MSR_HV_SIEFP);
+	if ((ctx->saved[SIMP] & MSR_HV_SIMP_ENABLE) ||
+	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_ENABLE))
+		return (EBUSY);
+	ctx->active[SIMP] = t->msg.paddr | MSR_HV_SIMP_ENABLE |
+	    (ctx->saved[SIMP] & MSR_HV_SIMP_RSVD_MASK);
+	ctx->active[SIEFP] = t->event.paddr | MSR_HV_SIEFP_ENABLE |
+	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_RSVD_MASK);
+	ctx->entry_va = va;
+	ctx->entry_gpa = gpa;
+	ctx->last_status = UINT16_MAX;
+	ctx->transport = t;
+	t->arg = ctx;
+	t->hypercall = masked_post;
+	t->eom = t->poll = vmbus_eom;
+
+	/* Only the first two entries belong to this test. Record the write
+	 * before readback so teardown can retain any unconfirmed mapping. */
+	mb();
+	for (i = SIMP; i <= SIEFP; ++i) {
+		if (RDMSR(synic_msr[i]) != ctx->saved[i])
+			return (vmbus_synic_teardown(ctx) == 0 ? EBUSY : EISCONN);
+		ctx->installed = i + 1;
+		WRMSR(synic_msr[i], ctx->active[i]);
+		if (RDMSR(synic_msr[i]) != ctx->active[i])
+			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
+	}
+	ctx->ready = true;
+	return (0);
+}
+#endif
+
 int
 vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
     unsigned vector, uint64_t entry_va, uint64_t entry_gpa)

@@ -7,6 +7,61 @@
 #include "vmbus_platform.h"
 #include "vms_boot.h"
 
+#ifdef HV_BOOT_CONTACT
+extern uint64_t HV_VMBUS_RDMSR(uint32_t);
+
+/* One diagnostic exchange on the HVD5 NOVECTOR path. SINT2 stays masked.
+ * Do not open channels or publish disk units, even if negotiation works. */
+int
+vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
+    struct vmbus_softc *bus, uint64_t va, uint64_t gpa, unsigned cpus)
+{
+	int error, restore, unload;
+
+	if (p == NULL || t == NULL || bus == NULL || !t->polls)
+		return (EINVAL);
+	if (cpus != 1 || p->transport != NULL || p->hc.hc_addr ||
+	    p->synic.transport != NULL || p->intr.transport != NULL || bus->arg != NULL)
+		error = EBUSY;
+	else
+		error = vmbus_masked_probe(t, va, gpa);
+	/* Do not borrow an existing overlay or change an existing identity. */
+	if (!error && (HV_VMBUS_RDMSR(0x40000000) != 0 ||
+	    (HV_VMBUS_RDMSR(MSR_HV_HYPERCALL) & 3)))
+		error = EBUSY;
+	HV_TRACE(GUARD, error, cpus, t->polls);
+	if (error)
+		return (error);
+
+	p->transport = t;
+	error = hypercall_page_setup(&p->hc, va, gpa, HV_CONTACT_ID);
+	if (!error && (!p->hc.hc_id_owned || p->hc.hc_borrowed))
+		error = EBUSY;
+	HV_TRACE(OVERLAY, error, p->hc.hc_id_owned, p->hc.hc_borrowed);
+	if (!error) {
+		error = vmbus_masked_setup(&p->synic, t, va, gpa);
+		HV_TRACE(MASKED, error, p->synic.installed, 0);
+	}
+	if (!error) {
+		error = vmbus_transport_connect(bus, t);
+		HV_TRACE(BUS, error, t->version, hv_boot_irqs);
+		HV_TRACE(POST, p->synic.last_status, t->owner == bus, 0);
+		/* After a lost CONNECT reply the host might still own the pages.
+		 * A late reply can arrive ahead of the UNLOAD acknowledgement.
+		 * Allow one further bounded receive, never a second post. */
+		if (t->owner == bus) {
+			unload = vmbus_transport_disconnect(bus);
+			if (unload && t->unloading)
+				unload = vmbus_transport_disconnect(bus);
+			HV_TRACE(UNLOAD, unload, p->synic.last_status, !unload);
+		}
+	}
+	restore = t->owner ? EISCONN : vmbus_platform_stop(p);
+	HV_TRACE(RESTORE, restore, p->transport != NULL, hv_boot_irqs);
+	return (restore ? EISCONN : error);
+}
+#endif
+
 int
 vmbus_platform_stop(struct vmbus_platform *p)
 {

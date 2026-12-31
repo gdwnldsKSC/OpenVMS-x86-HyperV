@@ -21,6 +21,13 @@ int vmbus_platform_start(struct vmbus_platform *, struct vmbus_transport *,
     const struct vmbus_intr_ops *, void *, uint64_t, uint64_t, uint64_t);
 int vmbus_platform_stop(struct vmbus_platform *);
 
+#ifdef HV_BOOT_CONTACT
+/* CONTACT build only. Keep all DMA pages resident if the platform or
+ * transport still has an owner on return. No channel is ever opened. */
+int vmbus_boot_contact(struct vmbus_platform *, struct vmbus_transport *,
+    struct vmbus_softc *, uint64_t, uint64_t, unsigned);
+#endif
+
 #ifdef VMBUS_KERNEL
 uint64_t vms_hypercall_address(void);
 int vms_hypercall_gpa(uint64_t, uint64_t *);

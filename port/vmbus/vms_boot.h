@@ -6,7 +6,19 @@
 
 /* Three unsigned fields per event. No pointers, disk IDs or data. */
 #ifdef HV_BOOT_DIAG
+#ifdef HV_BOOT_CONTACT
+#define HV_CONTACT_EVENTS(X) \
+	X(GUARD, "contact guard=%u active_cpus=%u polls=%u") \
+	X(OVERLAY, "overlay error=%u id_owned=%u borrowed=%u") \
+	X(MASKED, "masked setup error=%u pages=%u") \
+	X(POST, "post status=%x owner=%u") \
+	X(UNLOAD, "unload error=%u status=%x ack=%u") \
+	X(RESTORE, "restore error=%u retained=%u irqs=%u")
+#else
+#define HV_CONTACT_EVENTS(X)
+#endif
 #define HV_EVENTS(X) \
+	HV_CONTACT_EVENTS(X) \
 	X(START, "READ ONLY ctrlinit idb=%u ddb=%u crb=%u") \
 	X(BLOCKS, "sizes idb=%u crb=%u valid=%u") \
 	X(ADAPTER, "adapter present=%u type=%u xbus=%u") \
