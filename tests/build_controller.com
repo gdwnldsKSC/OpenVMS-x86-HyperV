@@ -3,7 +3,10 @@ $! Copyright (c) 2026, gdwnldsKSC
 $! Process-private controller simulation. No kernel or hardware objects.
 $ on warning then exit $status
 $ if f$search("[.tests]controller.dir") .eqs. "" then create/directory [.tests.controller]
-$ options = "/standard=relaxed/define=(VMBUS_KERNEL,VMBUS_PRIVATE_ISR)" + -
+$ defs = "(VMBUS_KERNEL,VMBUS_PRIVATE_ISR)"
+$ if p1 .eqs. "DIAG" then defs = "(VMBUS_KERNEL,VMBUS_PRIVATE_ISR,HV_BOOT_DIAG)"
+$ if (p1 .nes. "") .and. (p1 .nes. "DIAG") then exit 44
+$ options = "/standard=relaxed/define=" + defs + -
     "/assume=noclean_parameters/instruction=nofloat/pointer_size=32/names=shortened" + -
     "/include=([.port.include],[.port.vmbus],[.port.storvsc],[.tests]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
@@ -65,6 +68,7 @@ $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_discover 1
 $ run [.tests.controller]controller_test.exe
+$ if p1 .eqs. "DIAG" then exit 1
 $ define/user hv_test_cache_loss 1
 $ run [.tests.controller]controller_test.exe
 $ define/user hv_test_sense_loss 1

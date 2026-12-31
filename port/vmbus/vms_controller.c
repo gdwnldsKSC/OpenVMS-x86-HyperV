@@ -5,6 +5,7 @@
 /* Single XBUS controller, permanently resident once connected. */
 #include "vms_controller.h"
 #include "vms_children.h"
+#include "vms_boot.h"
 #include "vms_disk.h"
 #include <adpdef.h>
 #include <busdef.h>
@@ -196,6 +197,7 @@ hv_rescan(int64 fr3, int64 fr4, FKB *fork)
 	if (!atomic_load_acq_32(&set->enabled) && !sc->refreshing) {
 		sc->attempts++;
 		sc->error = vms_children_reconnect(&sc->children, &sc->transport);
+		HV_TRACE(RETRY, sc->attempts, sc->error, hv_boot_irqs);
 		if (sc->error)
 			goto failed;
 		set->next = set->commit = 0;
@@ -273,12 +275,17 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 	struct vms_vector *v = &sc->vector;
 	BUSARRAYENTRY *bae;
 	bool imported;
+	int error;
 
 	if (sc->ddb != NULL)
 		return (connected(sc, idb, ddb, crb) ? SS$_NORMAL : SS$_DEVOFFLINE);
+	HV_TRACE(START, idb != NULL, ddb != NULL, crb != NULL);
 	bae = controller_entry(idb, crb);
-	if (bae == NULL || ddb == NULL)
+	if (bae == NULL || ddb == NULL) {
+		HV_TRACE(BIND, 0, ENXIO, 0);
 		return (SS$_NOSUCHDEV);
+	}
+	HV_TRACE(ROUTE, crb->crb$l_node, bae->busarray$l_ivec, bae->busarray$l_scb_offset);
 	imported = v->bae == NULL;
 	if (imported) {
 		v->bae = bae;
@@ -286,7 +293,9 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 		v->route.scb_offset = bae->busarray$l_scb_offset;
 		v->published = true;
 	}
-	if (v->bae != bae || vms_vector_install(v, &sc->irq, crb, idb)) {
+	error = v->bae != bae ? EBUSY : vms_vector_install(v, &sc->irq, crb, idb);
+	HV_TRACE(BIND, 1, error, !error);
+	if (error) {
 		if (imported)
 			memset(v, 0, sizeof(*v));
 		return (SS$_DEVOFFLINE);
@@ -324,22 +333,36 @@ attach(struct hv_controller *sc)
 
 	/* A primitive fork runs locally. Do not migrate or change affinity at
 	 * fork IPL. Check the VP before touching even a retained connection. */
-	if (!unit_valid(sc, sc->irq.idb, sc->unit) ||
-	    HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) != 0)
+	if (!unit_valid(sc, sc->irq.idb, sc->unit)) {
+		HV_TRACE(WORK, 0, 0, 0);
 		return (ENXIO);
+	}
+	{
+		uint32_t vp = HV_VMBUS_RDMSR(MSR_HV_VP_INDEX);
+
+		HV_TRACE(WORK, 1, vp, CONTACT_POLLS);
+		if (vp != 0)
+			return (ENXIO);
+	}
 	if (sc->transport.msg.vaddr != NULL && rollback(sc))
 		return (EISCONN);
 	sc->transport.polls = CONTACT_POLLS;
 	error = vmbus_dma_alloc(&sc->transport);
+	HV_TRACE(DMA, error, 0, 0);
 	if (error)
 		return (error);
 	/* Require an existing guest ID. Never invent a vendor identifier. */
 	error = vmbus_vms_start(&sc->platform, &sc->transport, &sc->irq.ops,
 	    &sc->irq, 0);
-	if (!error)
+	HV_TRACE(PLATFORM, error, sc->platform.intr.vector, hv_boot_irqs);
+	if (!error) {
 		error = vmbus_transport_connect(&sc->bus, &sc->transport);
+		HV_TRACE(BUS, error, sc->transport.version, hv_boot_irqs);
+	}
 	if (!error) {
 		error = vms_children_attach(&sc->children, &sc->transport);
+		if (error)
+			HV_TRACE(ABORT, error, 0, sc->children.channel.ch_bufring_gpadl != 0);
 		/* A failed channel teardown already tried to close the mapping.
 		 * Retry from rollback on the next VP 0 initialization. */
 		if (error == EISCONN)
@@ -365,7 +388,11 @@ hv_start(int64 fr3, int64 fr4, FKB *fork)
 
 	if (!sc->error && sc->children.attached != NULL) {
 		sc->disks.cpu = current_cpu();
+		HV_TRACE(SCAN, sc->disks.next, sc->disks.next / HV_LUNS, hv_boot_irqs);
 		sc->error = hv_disk_scan(&sc->disks, &sc->children.storage);
+		if (sc->error)
+			HV_TRACE(ABORT, sc->error, sc->disks.next,
+			    sc->children.channel.ch_bufring_gpadl != 0);
 		if (!sc->error && sc->disks.commit < HV_DISKS) {
 			/* Keep ownership, yielding the fork lock between batches. */
 			sc->scanning = true;
@@ -376,6 +403,7 @@ hv_start(int64 fr3, int64 fr4, FKB *fork)
 		if (sc->error && sc->error != EISCONN && rollback(sc))
 			sc->error = EISCONN;
 	}
+	HV_TRACE(DONE, sc->error, sc->disks.found, hv_boot_irqs);
 	sc->scanning = false;
 	sc->ready = sc->error == 0;
 	if (sc->ready && sc->children.attached) {
@@ -401,8 +429,11 @@ hv_unitinit(IDB *idb, UCB *unit)
 			return (SS$_DEVOFFLINE);
 		return (hv_disk_unit(&sc->disks, unit));
 	}
-	if (!unit_valid(sc, idb, unit))
+	if (!unit_valid(sc, idb, unit)) {
+		HV_TRACE(UNIT, 0, sc->busy, sc->ready);
 		return (SS$_DEVOFFLINE);
+	}
+	HV_TRACE(UNIT, 1, sc->busy, sc->ready);
 	if (__ATOMIC_OR_LONG(&sc->busy, 1) != 0)
 		return (SS$_NORMAL);
 	mb();

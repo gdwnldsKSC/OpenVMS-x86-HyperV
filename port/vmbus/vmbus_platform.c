@@ -5,6 +5,7 @@
 /* One OpenVMS worker owns the vector, hypercall mapping and SynIC.
  * The caller owns the DMA pages before start and after successful stop. */
 #include "vmbus_platform.h"
+#include "vms_boot.h"
 
 int
 vmbus_platform_stop(struct vmbus_platform *p)
@@ -41,15 +42,27 @@ vmbus_platform_start(struct vmbus_platform *p, struct vmbus_transport *t,
 
 	/* Do not overlay a transport page even momentarily. */
 	error = vmbus_synic_probe(t, va, gpa);
+	HV_TRACE(STARTUP, 1, error, 0);
 	if (error)
 		return (error);
 
 	p->transport = t;
 	error = vmbus_intr_setup(&p->intr, t, ops, arg);
-	if (!error)
+	HV_TRACE(STARTUP, 2, error, p->intr.vector);
+	if (!error) {
+#ifdef HV_BOOT_DIAG
+		extern uint64_t HV_VMBUS_RDMSR(uint32_t);
+		uint64_t hc = HV_VMBUS_RDMSR(MSR_HV_HYPERCALL);
+
+		HV_TRACE(STATE, HV_VMBUS_RDMSR(0x40000000) != 0, hc & 1, (hc >> 1) & 1);
+#endif
 		error = hypercall_page_setup(&p->hc, va, gpa, guest_id);
-	if (!error)
+		HV_TRACE(STARTUP, 3, error, p->intr.vector);
+	}
+	if (!error) {
 		error = vmbus_synic_setup(&p->synic, t, p->intr.vector, va, gpa);
+		HV_TRACE(STARTUP, 4, error, p->intr.vector);
+	}
 	if (error) {
 		if (vmbus_platform_stop(p))
 			return (EISCONN);

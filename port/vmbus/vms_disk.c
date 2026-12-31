@@ -5,6 +5,7 @@
 /* Boot-time discovery and notification-driven rescans. The executive creates and links the unit slots.
  * Never acquire the I/O database mutex or edit its lists at fork IPL. */
 #include "vms_disk.h"
+#include "vms_boot.h"
 #include "scsi_all.h"
 #include <dcdef.h>
 #include <devdef.h>
@@ -88,6 +89,10 @@ publish(struct hv_disks *set, struct hv_slot *slot)
 	ucb->ucb$b_devtype = DT$_GENERIC_DK;
 	ucb->ucb$l_devchar |= DEV$M_RND | DEV$M_DIR | DEV$M_FOD |
 	    DEV$M_SHR | DEV$M_IDV;
+#ifdef HV_BOOT_DIAG
+	ucb->ucb$l_devchar &= ~DEV$M_ODV;
+	ucb->ucb$l_devchar |= DEV$M_SWL;
+#else
 	/* Advertise output only for direct-access disks. Preserve any
 	 * existing software write lock set during configuration. */
 	if (unit->lun->type == 0) {
@@ -101,6 +106,7 @@ publish(struct hv_disks *set, struct hv_slot *slot)
 		ucb->ucb$l_devchar &= ~DEV$M_ODV;
 		ucb->ucb$l_devchar |= DEV$M_SWL;
 	}
+#endif
 	ucb->ucb$b_devclass = DC$_DISK;
 	ucb->ucb$l_devchar |= DEV$M_AVL;
 	mb();
@@ -484,6 +490,42 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 		return (0);
 	} else if (error)
 		return (error);
+#ifdef HV_BOOT_DIAG
+	/* One first-attach probe per readable LUN. Only the PVD signature
+	 * is examined. Never print payloads or reuse a lost transfer. */
+	if (set->storage == NULL) {
+		unsigned n = set->next + 1;
+
+		HV_TRACE(LUN, n, dev.type, dev.block_size);
+		if (dev.blocks) {
+			struct storvsc_io read = { 0 };
+			bool dvd = dev.type == 5 && dev.block_size == 2048 && dev.blocks > 16;
+			unsigned lba = dvd ? 16 : 0;
+			bool pvd = false;
+
+			error = hyperv_dma_io(dma, 0, dev.block_size, &read);
+			if (error)
+				return (error);
+			memset(read.data, 0, read.length);
+			HV_TRACE(READ, n, lba, read.length);
+			error = hv_storvsc_read_10(stor, &dev, &read, lba, 1);
+			if (!error && dvd)
+				pvd = read.data[0] == 1 && read.data[1] == 'C' &&
+				    read.data[2] == 'D' && read.data[3] == '0' &&
+				    read.data[4] == '0' && read.data[5] == '1' && read.data[6] == 1;
+			HV_TRACE(RESULT, error, read.result.transferred, pvd);
+			if (error) {
+				HV_TRACE(SENSE, read.result.vstor_status, read.result.srb_status,
+				    read.result.scsi_status);
+				if (error == EISCONN ||
+				    stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
+					return (error);
+				slot->uncertain = true;
+				return (0);
+			}
+		}
+	}
+#endif
 	slot->candidate = dev;
 	slot->detected = true;
 	set->found++;

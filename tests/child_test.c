@@ -41,6 +41,10 @@ static struct {
 static bool
 scan_complete(void)
 {
+#ifdef HV_BOOT_DIAG
+	if (host.lun.reads != 7)
+		return (false);
+#endif
 	/* Fourteen eligible drives, one usable page 83 and thirteen fallbacks. */
 	return (host.lun.reports == 2 && host.lun.inquiries == (host.lun.sparse ? 15 : 128) &&
 	    host.lun.vpd == 27 &&

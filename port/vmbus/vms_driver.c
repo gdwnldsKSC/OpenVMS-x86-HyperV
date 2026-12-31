@@ -4,6 +4,7 @@
 
 /* Unit zero controls XBUS. Only discovered disks accept direct I/O. */
 #include "vms_disk.h"
+#include "vms_boot.h"
 #include <adpdef.h>
 #include <ssdef.h>
 #include <spldef.h>
@@ -13,6 +14,31 @@
 #include <fdtdef.h>
 #include <iodef.h>
 #include <vms_drivers.h>
+
+#ifdef HV_BOOT_DIAG
+#ifdef VMBUS_PRIVATE_ISR
+#include <stdio.h>
+#define boot_print printf
+#else
+extern int exe$kprintf(char *, ...);
+#define boot_print exe$kprintf
+#endif
+
+#pragma extern_model save
+#pragma extern_model strict_refdef "EXEC$NONPAGED_DATA"
+volatile unsigned hv_boot_irqs;
+#define HV_FORMAT(name, text) "HVD1 " text "\n",
+char hv_boot_format[HV_EVT_COUNT][80] = { HV_EVENTS(HV_FORMAT) };
+#undef HV_FORMAT
+#pragma extern_model restore
+
+void
+hv_boot_trace(enum hv_event event, unsigned a, unsigned b, unsigned c)
+{
+	if ((unsigned)event < HV_EVT_COUNT)
+		boot_print(hv_boot_format[event], a, b, c);
+}
+#endif
 
 extern DPT driver$dpt;
 extern DDT driver$ddt;

@@ -29,6 +29,17 @@ enqueue(IRP *irp, UCB *ucb)
 
 #define AFTER_WRITE (IO$M_FILE_FLUSH | IO$M_BARRIER)
 
+#ifdef HV_BOOT_DIAG
+/* Apply the diagnostic image's policy independently of mutable UCB
+ * characteristics and before interpreting any function modifiers. */
+static bool
+diag_output(const IRP *irp)
+{
+	return (irp->irp$v_fcode == IO$_WRITELBLK || irp->irp$v_fcode == IO$_WRITEPBLK ||
+	    irp->irp$v_fcode == IO$_FLUSH);
+}
+#endif
+
 /* The executive can deliver extended write modifiers in the IRP status
  * bits. BARRIER shares a bit with READ_TO_EOF and is write-only here. */
 static bool
@@ -121,6 +132,10 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 	generation = atomic_load_acq_32(&((struct hv_unit *)ucb)->generation);
 	if (hv_qio_target(ucb) == NULL)
 		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
+#ifdef HV_BOOT_DIAG
+	if (diag_output(irp))
+		return (exe_std$abortio(irp, pcb, ucb, SS$_WRITLCK));
+#endif
 	/* No buffer to lock for a cache or volume control. */
 	if (irp->irp$l_func == IO$_FLUSH || irp->irp$l_func == IO$_PACKACK ||
 	    irp->irp$l_func == IO$_AVAILABLE) {
@@ -300,14 +315,21 @@ active_qio(struct hv_disks *set, struct hv_slot *slot, IRP *irp, int *moved)
 	bool writing;
 	int status;
 
+#ifdef HV_BOOT_DIAG
+	/* A request delivered directly to START bypasses the FDT. */
+	if (diag_output(irp))
+		return (SS$_WRITLCK);
+#endif
 	if (irp->irp$l_func == IO$_FLUSH)
 		status = ucb->ucb$v_valid ? flush_disk(set, slot->unit) : SS$_VOLINV;
 	else if (irp->irp$l_func == IO$_PACKACK)
 		status = hv_disk_packack(set, slot->unit);
 	else if (irp->irp$l_func == IO$_AVAILABLE) {
 		status = SS$_NORMAL;
+#ifndef HV_BOOT_DIAG
 		if (ucb->ucb$v_valid && slot->lun.type == 0)
 			status = flush_disk(set, slot->unit);
+#endif
 		if (status == SS$_NORMAL)
 			hv_disk_release(slot->unit);
 	} else {

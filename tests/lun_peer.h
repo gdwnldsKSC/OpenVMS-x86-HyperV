@@ -8,7 +8,11 @@
 
 enum lun_phase {
 	LUN_INQUIRY, LUN_DEVICE_ID, LUN_SERIAL, LUN_READY, LUN_SENSE, LUN_RETRY,
-	LUN_CAPACITY, LUN_CAPACITY16, LUN_REPORT
+	LUN_CAPACITY, LUN_CAPACITY16,
+#ifdef HV_BOOT_DIAG
+	LUN_READ512, LUN_READ2048, LUN_READ4096,
+#endif
+	LUN_REPORT
 };
 
 struct lun_identity {
@@ -23,6 +27,9 @@ struct lun_peer {
 	uint64_t pfn;
 	uint64_t page[4096 / 8];
 	unsigned reports, inquiries, vpd, ready, senses, capacities, wide;
+#ifdef HV_BOOT_DIAG
+	unsigned reads;
+#endif
 	enum lun_phase next;
 	bool fail_io, sparse;
 };
@@ -92,6 +99,12 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		{ 0, 6, { 0 } },
 		{ 8, 10, { 0x25 } },
 		{ 32, 16, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } },
+#ifdef HV_BOOT_DIAG
+		/* One native block at LBA zero, or the DVD descriptor at 16. */
+		{ 512, 10, { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 } },
+		{ 2048, 10, { 0x28, 0, 0, 0, 0, 16, 0, 0, 1, 0 } },
+		{ 4096, 10, { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 } },
+#endif
 		{ 520, 12, { 0xa0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 0, 0 } }
 	};
 	static const unsigned media[] = { 0, 4, 8, 10, 11, 12, 13, 14, 15, 16, 127 };
@@ -172,6 +185,9 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		peer->inquiries++;
 		if (peer->fail_io && index == 1) {
 			CHECK(peer->capacities == 1);
+#ifdef HV_BOOT_DIAG
+			CHECK(peer->reads == 1);
+#endif
 			id = storage->last_id;	/* stale completion after disk 0 */
 		}
 		switch (index) {
@@ -286,6 +302,21 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		for (i = 0; i < 8; i++)
 			data[7 - i] = (uint8_t)(last >> (8 * i));
 		data[10] = index == 8 || index == 13 ? 2 : 16;
+#ifdef HV_BOOT_DIAG
+		if (index == 8 || index == 13)
+			peer->next = LUN_READ512;
+		else if (index == 10 || index == 14)
+			peer->next = LUN_READ4096;
+	} else if (phase >= LUN_READ512) {
+		static const uint8_t readable[] = { 0, 4, 8, 10, 13, 14, 127 };
+
+		CHECK(peer->reads < sizeof(readable) && index == readable[peer->reads]);
+		peer->reads++;
+		if (index == 4)
+			memcpy(data, "\001CD001\001", 7);
+		else
+			memset(data, 0x80 | index, actual);
+#endif
 	} else {
 		CHECK(peer->capacities < sizeof(media) / sizeof(media[0]));
 		CHECK(index == media[peer->capacities]);
@@ -308,6 +339,11 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 				data[6] = 16;
 			break;
 		}
+#ifdef HV_BOOT_DIAG
+		if (peer->next != LUN_CAPACITY16)
+			peer->next = index == 0 ? LUN_READ512 :
+			    index == 4 ? LUN_READ2048 : LUN_READ4096;
+#endif
 	}
 complete:
 	memcpy(reply + 8, &id, sizeof(id));

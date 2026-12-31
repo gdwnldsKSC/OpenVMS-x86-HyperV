@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2026, gdwnldsKSC
+ */
+#ifndef VMS_BOOT_H
+#define VMS_BOOT_H
+
+/* Three unsigned fields per event. No pointers, disk IDs or data. */
+#ifdef HV_BOOT_DIAG
+#define HV_EVENTS(X) \
+	X(START, "READ ONLY ctrlinit idb=%u ddb=%u crb=%u") \
+	X(ROUTE, "XBUS node=%u vector=%x scb=%x") \
+	X(BIND, "controller match=%u vector_error=%u installed=%u") \
+	X(UNIT, "unit zero valid=%u busy=%u ready=%u") \
+	X(WORK, "worker owner=%u vp=%u polls=%u") \
+	X(DMA, "transport pages error=%u") \
+	X(STATE, "guest-id-present=%u hypercall-enabled=%u locked=%u") \
+	X(STARTUP, "platform step=%u error=%u vector=%x") \
+	X(PLATFORM, "platform result=%u vector=%x irqs=%u") \
+	X(BUS, "contact error=%u version=%x irqs=%u") \
+	X(OFFERS, "offers error=%u primary-count=%u selected=%u") \
+	X(CHANNEL, "channel=%u ring-frames=%u opening") \
+	X(VSTOR, "VSTOR error=%u version=%x max-transfer=%u") \
+	X(SCAN, "scan start=%u target=%u irqs=%u") \
+	X(LUN, "unit=%u type=%u sector=%u") \
+	X(READ, "READ10 unit=%u lba=%u bytes=%u") \
+	X(RESULT, "read error=%u transferred=%u dvd-pvd=%u") \
+	X(SENSE, "status vstor=%x srb=%x scsi=%x") \
+	X(ABORT, "abort error=%u next=%u gpadl-held=%u") \
+	X(DONE, "init result=%u found=%u irqs=%u") \
+	X(RETRY, "reconnect attempt=%u error=%u irqs=%u")
+
+#define HV_NUMBER(name, text) HV_EVT_##name,
+enum hv_event { HV_EVENTS(HV_NUMBER) HV_EVT_COUNT };
+#undef HV_NUMBER
+extern volatile unsigned hv_boot_irqs;
+void hv_boot_trace(enum hv_event, unsigned, unsigned, unsigned);
+#define HV_TRACE(name,a,b,c) \
+	hv_boot_trace(HV_EVT_##name, (unsigned)(a), (unsigned)(b), (unsigned)(c))
+#else
+#define HV_TRACE(name,a,b,c) ((void)0)
+#endif
+#endif /* VMS_BOOT_H */

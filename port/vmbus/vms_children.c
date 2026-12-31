@@ -4,6 +4,7 @@
 
 /* OpenVMS binding for FreeBSD's VMBus child probe and StorVSC attach. */
 #include "vms_children.h"
+#include "vms_boot.h"
 
 #ifndef VMBUS_KERNEL
 #error The controller owns nonpaged channel memory
@@ -60,7 +61,9 @@ open_primary(struct vms_children *children, struct vmbus_transport *t)
 	stor->hs_wait = vmbus_transport_wait;
 	stor->hs_wait_io = vmbus_transport_wait_io;
 	stor->hs_wait_arg = chan;
+	HV_TRACE(CHANNEL, chan->ch_id, children->rings.page_count, 0);
 	error = hv_storvsc_connect_vsp(stor, &br);
+	HV_TRACE(VSTOR, error, stor->vmstor_proto_version, stor->hs_props.max_transfer_bytes);
 	if (error)
 		return (error);
 	children->attached = child;
@@ -83,6 +86,7 @@ vms_children_attach(struct vms_children *children, struct vmbus_transport *t)
 
 	/* A completed bus scan can legitimately contain no storage devices. */
 	error = vmbus_enumerate(t->owner, &gStorVscDeviceType, chan, inv);
+	HV_TRACE(OFFERS, error, inv->count, chan->ch_id);
 	if (error)
 		return (error == ENOENT && inv->complete ? 0 : error);
 	error = hyperv_dma_alloc(&children->rings, 2 * STOR_RING_BYTES);

@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, gdwnldsKSC
+"""Read-only tests using the operator's BM160-fixed input, DIAG image and DVD."""
+import argparse
+import mmap
+from pathlib import Path
+import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import e924_diagnostic as dvd
+
+
+def rejected(function, *args):
+    try:
+        function(*args)
+    except ValueError:
+        return
+    raise AssertionError(f"{function.__name__} accepted invalid input")
+
+
+def records(data, start, header):
+    length = (dvd.word(data, header+30)-1)*512 + dvd.word(data, header+32)
+    rows = []
+    offset = 0
+    while offset < length:
+        p = start+offset
+        size, = struct.unpack_from("<H", data, p)
+        rows.append(data[p+2:p+2+size])
+        offset += 2+size+(size & 1)
+    dvd.require(offset == length, "Bad VAR record boundary")
+    return rows
+
+
+def test(source, driver, output):
+    digest = dvd.build(source, driver, output, verify_only=True)
+    print(f"PASS  complete DVD readback {digest}")
+    image = driver.read_bytes()
+    rejected(dvd.build, source, driver, output)
+    rejected(dvd.validate_driver, image[:-512])
+    rejected(dvd.validate_driver, image.replace(b"HVD1 READ ONLY", b" " * 14))
+    rejected(dvd.plan, bytes(512), image)
+    print("PASS  output protection, wrong kit, truncated image and missing diagnostic marker")
+
+    with source.open("rb") as src, output.open("rb") as dst, \
+            mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as old, \
+            mmap.mmap(dst.fileno(), 0, access=mmap.ACCESS_COPY) as new:
+        cfg = (dvd.MD+115841*512, dvd.MD+236*512)
+        startup = (1397584*512, 2647688*512)
+        lines = records(new, *cfg)
+        dvd.require(lines[:-8] == records(old, *cfg) and
+                    sum(dvd.NAME in row for row in lines) == 1, "Bad configuration merge")
+        lines = records(new, *startup)
+        dvd.require(lines.pop(278) == dvd.SELECT and lines.pop(273) == dvd.BANNER and
+                    lines == records(old, *startup), "Startup records lost or reordered")
+        print("PASS  original configuration and startup records preserved in order")
+
+        for layout in (dvd.INNER, dvd.OUTER):
+            base, ibmap, bmap, cluster, fid, lbn, _, page, at, runs = layout
+            # Mutations are private to this process. Check each fault in isolation.
+            fid_pos = base+ibmap*512+(fid-1)//8
+            for p in (fid_pos, base+lbn*512+510, base+page*512+at+6):
+                saved = new[p]
+                new[p] ^= 1 << ((fid-1) % 8) if p == fid_pos else 1
+                rejected(dvd.read_driver, new, layout)
+                new[p] = saved
+            bit = runs[0][0]//cluster
+            p = base+bmap*512+bit//8
+            saved = new[p]
+            new[p] |= 1 << (bit % 8)
+            rejected(dvd.read_driver, new, layout)
+            new[p] = saved
+            dvd.require(dvd.read_driver(new, layout) == image, "Driver readback mismatch")
+        print("PASS  both volumes reject free headers, bad checksums, wrong names and free clusters")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "driver", "output"):
+        parser.add_argument(name, type=Path)
+    test(**vars(parser.parse_args()))

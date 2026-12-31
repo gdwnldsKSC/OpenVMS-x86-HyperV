@@ -57,6 +57,9 @@ static unsigned allocations, starts, stops, frees;
 
 void test_vmbus_children(void);
 void test_qio(struct hv_unit *, unsigned *, bool);
+#ifdef HV_BOOT_DIAG
+void test_diag_qio(struct hv_unit *);
+#endif
 void test_flush_loss(struct hv_unit *);
 void test_recovery(struct hv_unit *);
 void test_sense_loss(struct hv_unit *);
@@ -222,8 +225,12 @@ check_disks(void)
 		CHECK(u->ucb$b_devclass == DC$_DISK && u->ucb$b_devtype == DT$_GENERIC_DK);
 		CHECK(u->ucb$w_devbufsiz == 512 && disk->ucb$l_maxbcnt == 128 * 1024);
 		CHECK(u->ucb$l_devchar & DEV$M_IDV);
+#ifdef HV_BOOT_DIAG
+		CHECK((u->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) == DEV$M_SWL);
+#else
 		CHECK((u->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) ==
 		    (n == 5 || n == 8 ? DEV$M_SWL : DEV$M_ODV));
+#endif
 		CHECK(!strcmp(dev->vendor, "Msft") && !strcmp(dev->revision, "1.0"));
 		if (n == 5 || n == 8) {
 			CHECK(dev->type == 5 && dev->removable);
@@ -797,6 +804,12 @@ main(void)
 		CHECK(slots[1].lun && slots[5].lun);
 	register_disk(HV_DISKS);	/* last slot arrives after discovery */
 	check_disks();
+#ifdef HV_BOOT_DIAG
+	puts("PASS  diagnostic boot READ(10) on seven ready LUNs including the DVD descriptor");
+	test_diag_qio(slots);
+	CHECK(!pending);
+	return (EXIT_SUCCESS);
+#else
 	if (!discover) {
 		puts("PASS  rejected REPORT LUNS on both targets, 128 sequential inquiries");
 		puts("PASS  sparse SCSI discovery, sense handling, probe retention and retry");
@@ -857,4 +870,5 @@ main(void)
 	printf("PASS  %s vector, driver tables, fork, contact and StorVSC retry\n",
 	    discover ? "preallocated" : "XBUS-assigned");
 	return (EXIT_SUCCESS);
+#endif
 }

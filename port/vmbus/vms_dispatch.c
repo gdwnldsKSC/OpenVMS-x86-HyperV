@@ -12,6 +12,7 @@
 #include <idbdef.h>
 #include <vecdef.h>
 #include "vms_vector.h"
+#include "vms_boot.h"
 #include <didtdef.h>
 
 #ifndef VMBUS_KERNEL
@@ -91,6 +92,9 @@ vms_irq_dispatch(IDB *idb, int scb_offset)
 		return;
 	if (!(old & IRQ_CLOSED)) {
 		mb();
+#ifdef HV_BOOT_DIAG
+		hv_boot_irqs++;	/* Single VP, never print from the ISR. */
+#endif
 		irq->handler(irq->cookie);
 	}
 	mb();

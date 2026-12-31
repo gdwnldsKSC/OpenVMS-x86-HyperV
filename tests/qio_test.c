@@ -241,8 +241,12 @@ reject(struct hv_unit *unit, unsigned func, uint64_t bytes, uint64_t p3, unsigne
 static void
 set_volume(struct hv_unit *unit, unsigned function)
 {
+#ifdef HV_BOOT_DIAG
+	bool flush = false;
+#else
 	bool flush = function == IO$_AVAILABLE && ((UCB *)unit)->ucb$v_valid &&
 	    unit->lun->type == 0;
+#endif
 
 	unsigned calls = flush;
 
@@ -262,7 +266,11 @@ set_volume(struct hv_unit *unit, unsigned function)
 	verify(SS$_NORMAL, 0, 0, calls);
 	CHECK(q.ucb->ucb$v_valid == (function == IO$_PACKACK));
 	CHECK(!(q.ucb->ucb$l_devchar & DEV$M_MNT));
+#ifdef HV_BOOT_DIAG
+	CHECK((q.ucb->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) == DEV$M_SWL);
+#else
 	CHECK(!!(q.ucb->ucb$l_devchar & DEV$M_ODV) == (unit->lun->type == 0));
+#endif
 }
 
 static void
@@ -288,6 +296,44 @@ hot_read(struct hv_unit *dev, bool ack)
 		set_volume(dev, IO$_PACKACK);
 	read_ok(dev, IO$_READLBLK, 512, 0, 0, 0, 1, 1);
 }
+
+#ifdef HV_BOOT_DIAG
+void
+test_diag_qio(struct hv_unit *units)
+{
+	struct hv_unit *disk = &units[1];
+	UCB *u = (UCB *)disk;
+	unsigned saved = u->ucb$l_devchar;
+	unsigned functions[] = { IO$_WRITELBLK, IO$_WRITEPBLK, IO$_FLUSH };
+	unsigned i, bytes;
+
+	hot_read(disk, true);
+	read_ok(disk, IO$_READPBLK, 512, 1, 1, 1, 1, 1);
+	/* Simulate a changed UCB and a caller bypassing the FDT. Both
+	 * paths must reject output before a copy or a storage command. */
+	u->ucb$l_devchar = (saved & ~DEV$M_SWL) | DEV$M_ODV;
+	for (i = 0; i < sizeof(functions) / sizeof(functions[0]); i++) {
+		bytes = functions[i] == IO$_FLUSH ? 0 : 512;
+		reject(disk, functions[i], bytes, 0, SS$_WRITLCK);
+		prepare(disk, functions[i], bytes, 0);
+		q.irp.irp$q_media = disk->generation;
+		q.irp.irp$l_bcnt = bytes;
+		q.irp.irp$pq_extent = (EXT_PQ)q.buf;
+		q.irp.irp$l_extent_boff = PREFIX;
+		q.locks = bytes != 0;
+		u->ucb$l_irp = &q.irp;
+		q.starts = 1;
+		driver$ddt.ddt$ps_start_2(&q.irp, u);
+		service();
+		verify(SS$_WRITLCK, 0, 0, 0);
+	}
+	reject(disk, IO$_WRITELBLK | IO$M_EXFUNC | IO$M_BARRIER, 0, 0, SS$_WRITLCK);
+	u->ucb$l_devchar = saved;
+	CHECK(u->ucb$v_valid);
+	set_volume(disk, IO$_AVAILABLE);
+	puts("PASS  diagnostic PACKACK, reads, FDT and START write protection, release without flush");
+}
+#endif
 
 /* The drive changed without sending a notification. The confirmation
  * must fail even with the same capacity and an already valid volume. */
