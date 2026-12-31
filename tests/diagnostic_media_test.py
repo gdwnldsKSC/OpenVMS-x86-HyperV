@@ -38,7 +38,11 @@ def test(source, driver, output, embedded=False):
     image = driver.read_bytes()
     rejected(dvd.build, source, driver, output)
     rejected(dvd.validate_driver, image[:-512])
-    rejected(dvd.validate_driver, image.replace(b"HVD1 READ ONLY", b" " * 14))
+    version = dvd.validate_driver(image)
+    rejected(dvd.validate_driver, image.replace(version+b" READ ONLY", b" " * 14))
+    if version == b"HVD3":
+        rejected(dvd.validate_driver, image.replace(b"HVD3 entry valid=", b" " * 17))
+        rejected(dvd.validate_driver, image.replace(b"HVD3 wiring", b"HVD1 wiring"))
     rejected(dvd.plan, bytes(512), image)
     print("PASS  output protection, wrong kit, truncated image and missing diagnostic marker")
 
@@ -52,6 +56,10 @@ def test(source, driver, output, embedded=False):
                     sum(dvd.NAME in row for row in lines) == 1, "Bad configuration merge")
         lines = records(new, *startup)
         banner = dvd.EMBEDDED_BANNER if embedded else dvd.BANNER
+        if version == b"HVD3":
+            dvd.require(embedded, "HVD3 must reach the embedded handler")
+            banner = dvd.PROBE_BANNER
+            rejected(dvd.plan, old, image)
         dvd.require(lines.pop(278) == dvd.SELECT and lines.pop(273) == banner and
                     lines == records(old, *startup), "Startup records lost or reordered")
         print("PASS  original configuration and startup records preserved in order")
@@ -90,5 +98,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "driver", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--embedded", action="store_true", help="Check the HVD2 discovery probe")
+    parser.add_argument("--embedded", action="store_true", help="Check an HVD2 or HVD3 image")
     test(**vars(parser.parse_args()))

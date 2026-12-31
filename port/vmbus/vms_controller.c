@@ -77,27 +77,73 @@ hv_discover(BUSARRAYENTRY *bae)
 	return (vms_vector_alloc(&hv_controller.vector, bae));
 }
 
+#ifdef HV_BOOT_DIAG
+/* Record only flags and the current VP, never page addresses. This is
+ * deliberately independent of the XBUS match and never changes an MSR. */
+static void
+trace_host(void)
+{
+	uint64_t hc, sint;
+
+	if (!hyperv_identify()) {
+		HV_TRACE(HOST, 0, 0, 0);
+		return;
+	}
+	sint = HV_VMBUS_RDMSR(MSR_HV_SINT0 + VMBUS_SINT_MESSAGE);
+	HV_TRACE(HOST, 1, HV_VMBUS_RDMSR(MSR_HV_VP_INDEX),
+	    (sint & MSR_HV_SINT_MASKED) != 0);
+	hc = HV_VMBUS_RDMSR(MSR_HV_HYPERCALL);
+	HV_TRACE(STATE, HV_VMBUS_RDMSR(0x40000000) != 0, hc & 1, (hc >> 1) & 1);
+	HV_TRACE(SYNIC, HV_VMBUS_RDMSR(MSR_HV_SCONTROL) & MSR_HV_SCTRL_ENABLE,
+	    HV_VMBUS_RDMSR(MSR_HV_SIMP) & MSR_HV_SIMP_ENABLE,
+	    HV_VMBUS_RDMSR(MSR_HV_SIEFP) & MSR_HV_SIEFP_ENABLE);
+}
+#endif
+
 static BUSARRAYENTRY *
-controller_entry(IDB *idb, CRB *crb)
+controller_entry(IDB *idb, CRB *crb, bool report)
 {
 	ADP *adp;
 	BUSARRAY_HEADER *array;
 	BUSARRAYENTRY *bae;
 	unsigned node;
+	bool valid;
 
-	if (idb == NULL || crb == NULL || idb->idb$w_size < IDB$K_BASE_LENGTH ||
-	    crb->crb$w_size < CRB$K_LENGTH)
+	if (idb == NULL || crb == NULL)
+		return (NULL);
+	valid = idb->idb$w_size >= IDB$K_BASE_LENGTH && crb->crb$w_size >= CRB$K_LENGTH;
+	if (report)
+		HV_TRACE(BLOCKS, idb->idb$w_size, crb->crb$w_size, valid);
+	if (!valid)
 		return (NULL);
 	adp = idb->idb$ps_adp;
+	if (report)
+		HV_TRACE(ADAPTER, adp != NULL, adp != NULL ? adp->adp$l_adptype : 0, AT$_XBUS);
 	if (adp == NULL || adp->adp$l_adptype != AT$_XBUS)
 		return (NULL);
 	array = adp->adp$ps_bus_array;
 	node = crb->crb$l_node;
+	if (report)
+		HV_TRACE(ARRAY, array != NULL, array != NULL && array->busarray$ps_parent_adp == adp,
+		    array != NULL && array->busarray$l_bus_type == BUS$_XBUS);
 	if (array == NULL || array->busarray$ps_parent_adp != adp ||
-	    array->busarray$l_bus_type != BUS$_XBUS ||
-	    node >= array->busarray$l_bus_node_cnt)
+	    array->busarray$l_bus_type != BUS$_XBUS)
+		return (NULL);
+	if (report)
+		HV_TRACE(INDEX, node, array->busarray$l_bus_node_cnt, node < array->busarray$l_bus_node_cnt);
+	if (node >= array->busarray$l_bus_node_cnt)
 		return (NULL);
 	bae = (BUSARRAYENTRY *)array->busarray$q_entry_list + node;
+	if (report) {
+		/* The back-pointer may not yet be published. Never follow it or
+		 * adopt a physical route just because the hardware ID matched. */
+		HV_TRACE(ENTRY, !bae->busarray$v_invalid_bae, bae->busarray$q_hw_id == MSFT1000_ID,
+		    bae->busarray$ps_crb == NULL ? 0 : (bae->busarray$ps_crb == crb ? 1 : 2));
+		HV_TRACE(ROUTE, node, bae->busarray$l_ivec, bae->busarray$l_scb_offset);
+		HV_TRACE(WIRING, bae->busarray$l_gsin, bae->busarray$ps_ioapic != NULL,
+		    bae->busarray$v_msi || bae->busarray$v_msix);
+		HV_TRACE(IRQ, bae->busarray$v_int_enabled, idb->idb$v_shared_int, idb->idb$l_vector);
+	}
 	if (bae->busarray$ps_crb != crb || !match(bae))
 		return (NULL);
 	return (bae);
@@ -108,7 +154,7 @@ connected(struct hv_controller *sc, IDB *idb, DDB *ddb, CRB *crb)
 {
 	return (ddb != NULL && sc->ddb == ddb && sc->irq.crb == crb &&
 	    sc->irq.idb == idb && sc->irq.allocation == &sc->vector &&
-	    sc->vector.bae == controller_entry(idb, crb) &&
+	    sc->vector.bae == controller_entry(idb, crb, false) &&
 	    vms_irq_installed(&sc->irq));
 }
 
@@ -280,12 +326,14 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 	if (sc->ddb != NULL)
 		return (connected(sc, idb, ddb, crb) ? SS$_NORMAL : SS$_DEVOFFLINE);
 	HV_TRACE(START, idb != NULL, ddb != NULL, crb != NULL);
-	bae = controller_entry(idb, crb);
+#ifdef HV_BOOT_DIAG
+	trace_host();
+#endif
+	bae = controller_entry(idb, crb, true);
 	if (bae == NULL || ddb == NULL) {
-		HV_TRACE(BIND, 0, ENXIO, 0);
+		HV_TRACE(REJECT, ENXIO, 0, 0);
 		return (SS$_NOSUCHDEV);
 	}
-	HV_TRACE(ROUTE, crb->crb$l_node, bae->busarray$l_ivec, bae->busarray$l_scb_offset);
 	imported = v->bae == NULL;
 	if (imported) {
 		v->bae = bae;

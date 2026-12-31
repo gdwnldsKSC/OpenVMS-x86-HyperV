@@ -8,6 +8,16 @@
 #ifdef HV_BOOT_DIAG
 #define HV_EVENTS(X) \
 	X(START, "READ ONLY ctrlinit idb=%u ddb=%u crb=%u") \
+	X(BLOCKS, "sizes idb=%u crb=%u valid=%u") \
+	X(ADAPTER, "adapter present=%u type=%u xbus=%u") \
+	X(ARRAY, "array present=%u parent_ok=%u bus_ok=%u") \
+	X(INDEX, "index node=%u count=%u in_range=%u") \
+	X(ENTRY, "entry valid=%u hid_ok=%u crb_link=%u") \
+	X(WIRING, "wiring gsin=%u ioapic=%u msi=%u") \
+	X(IRQ, "interrupt enabled=%u shared=%u idb_scb=%x") \
+	X(HOST, "host hyperv=%u vp=%u sint_masked=%u") \
+	X(SYNIC, "synic enabled=%u message_page=%u event_page=%u") \
+	X(REJECT, "controller match=0 errno=%u vector_checked=%u installed=%u") \
 	X(ROUTE, "XBUS node=%u vector=%x scb=%x") \
 	X(BIND, "controller match=%u vector_error=%u installed=%u") \
 	X(UNIT, "unit zero valid=%u busy=%u ready=%u") \

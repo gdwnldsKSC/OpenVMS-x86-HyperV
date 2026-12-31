@@ -16,6 +16,7 @@
 #include <fkbdef.h>
 #include <hwscbdef.h>
 #include <spldef.h>
+#include <ssdef.h>
 #include <vecdef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,7 @@ static unsigned allocations, starts, stops, frees;
 void test_vmbus_children(void);
 void test_qio(struct hv_unit *, unsigned *, bool);
 #ifdef HV_BOOT_DIAG
+static unsigned probe_reads;
 void test_diag_qio(struct hv_unit *);
 #endif
 void test_flush_loss(struct hv_unit *);
@@ -93,6 +95,21 @@ hyperv_identify(void)
 uint64_t
 HV_VMBUS_RDMSR(uint32_t reg)
 {
+#ifdef HV_BOOT_DIAG
+	CHECK(hyperv);
+	switch (reg) {
+	case MSR_HV_SINT0 + VMBUS_SINT_MESSAGE:
+		probe_reads++;
+		return (MSR_HV_SINT_MASKED);
+	case 0x40000000:	/* Guest OS ID */
+	case MSR_HV_HYPERCALL:
+	case MSR_HV_SCONTROL:
+	case MSR_HV_SIMP:
+	case MSR_HV_SIEFP:
+		probe_reads++;
+		return (0);
+	}
+#endif
 	CHECK(hyperv && reg == MSR_HV_VP_INDEX);
 	reads++;
 	return (vp);
@@ -715,6 +732,42 @@ main(void)
 #define CTRL() (driver$ddt.ddt$ps_ctrlinit_2(&idb, &ddb, &crb) & 1)
 #define UNIT() (driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1)
 	CHECK(!UNIT());
+#ifdef HV_BOOT_DIAG
+	/* The embedded handler can assign a physical route even before the
+	 * bus entry names its CRB. Neither fact confers vector ownership. */
+	{
+		static CRB foreign;
+		unsigned vector = bae->busarray$l_ivec, scb = bae->busarray$l_scb_offset;
+
+		bae->busarray$l_gsin = 5;
+		bae->busarray$l_ivec = 0xde;
+		bae->busarray$l_scb_offset = idb.idb$l_vector = 0x15e0;
+		bae->busarray$ps_crb = NULL;
+		CHECK(hv_ctrlinit(&idb, &ddb, &crb) == SS$_NOSUCHDEV);
+		CHECK(!bae->busarray$ps_crb);
+		bae->busarray$ps_crb = &foreign;
+		CHECK(hv_ctrlinit(&idb, &ddb, &crb) == SS$_NOSUCHDEV);
+		CHECK(bae->busarray$ps_crb == &foreign);
+		bae->busarray$ps_crb = &crb;
+		CHECK(hv_ctrlinit(&idb, &ddb, &crb) == SS$_DEVOFFLINE);
+		CHECK(!queued && !idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd);
+		CHECK(bae->busarray$l_ivec == 0xde && bae->busarray$l_scb_offset == 0x15e0);
+		bae->busarray$l_gsin = 0;
+		bae->busarray$l_ivec = vector;
+		bae->busarray$l_scb_offset = idb.idb$l_vector = scb;
+	}
+	CHECK(probe_reads == 18 && reads == 3);
+	puts("PASS  diagnostic CRB ownership and physical XBUS route rejection");
+	idb.idb$ps_adp = NULL;
+	CHECK(!CTRL());
+	idb.idb$ps_adp = &adapter;
+	adapter.adp$ps_bus_array = NULL;
+	CHECK(!CTRL());
+	adapter.adp$ps_bus_array = &array;
+	bae->busarray$q_hw_id ^= 1;
+	CHECK(!CTRL());
+	bae->busarray$q_hw_id ^= 1;
+#endif
 	crb.crb$l_node = 1;
 	CHECK(!CTRL());
 	crb.crb$l_node = 0;
@@ -734,6 +787,10 @@ main(void)
 	CHECK(!CTRL() && !idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd);
 	slot.didt$l_vec = (int)(intptr_t)vec;
 	CHECK(CTRL() && CTRL() && vec->vec$ps_isr_pd == vms_irq_dispatch);
+#ifdef HV_BOOT_DIAG
+	CHECK(probe_reads == reads * 6);
+	reads = 0;	/* Count worker reads separately from controller probes. */
+#endif
 	for (n = 1; n < HV_DISKS; n++)
 		register_disk(n);
 	CHECK(!queued && !pending);
