@@ -8,17 +8,49 @@
 #include "vms_boot.h"
 
 #ifdef HV_BOOT_CONTACT
-/* One diagnostic exchange on the NOVECTOR path without interrupt delivery.
- * Do not open channels or publish disk units, even if negotiation works. */
+#include "vms_children.h"
+
+/* Reuse the controller's resident inventory. The normal attachment path
+ * would allocate rings and open the first storage channel here. */
+static int
+boot_offers(struct vmbus_softc *bus, struct vms_children *children)
+{
+	struct vmbus_inventory *inv = &children->devices;
+	struct vmbus_channel *chan = &children->channel;
+	unsigned i, storage = 0, selected = 0;
+	int error;
+
+	error = vmbus_enumerate(bus, &gStorVscDeviceType, chan, inv);
+	if (inv->complete) {
+		if (error == ENOENT)
+			error = 0;
+		for (i = 0; i < inv->count; ++i)
+			if (!memcmp(&inv->child[i].type, &gStorVscDeviceType,
+			    sizeof(gStorVscDeviceType)))
+				storage++;
+	}
+	if (bus->primary == chan) {
+		selected = chan->ch_id;
+		error = vmbus_chan_free(chan);
+	}
+	HV_TRACE(INVENTORY, error, inv->count, storage);
+	HV_TRACE(SELECTION, inv->complete, inv->subchannels, selected);
+	return (error);
+}
+
+/* One diagnostic exchange on the NOVECTOR path without interrupt delivery. */
 int
 vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
-    struct vmbus_softc *bus, uint64_t va, uint64_t gpa, unsigned cpus)
+    struct vmbus_softc *bus, struct vms_children *children, uint64_t va,
+    uint64_t gpa, unsigned cpus)
 {
 	int error, restore, unload;
 
-	if (p == NULL || t == NULL || bus == NULL || !t->polls)
+	if (p == NULL || t == NULL || bus == NULL || children == NULL || !t->polls)
 		return (EINVAL);
 	if (cpus != 1 || p->transport != NULL || p->hc.hc_addr ||
+	    children->channel.ch_vmbus != NULL || children->rings.vaddr != NULL ||
+	    children->attached != NULL || children->devices.complete ||
 	    p->synic.transport != NULL || p->intr.transport != NULL || bus->arg != NULL)
 		error = EBUSY;
 	else
@@ -49,13 +81,13 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 		error = vmbus_transport_connect(bus, t);
 		HV_TRACE(BUS, error, t->version, hv_boot_irqs);
 		HV_TRACE(POST, p->synic.last_status, t->owner == bus, 0);
-		/* After a lost CONNECT reply the host might still own the pages.
-		 * A late reply can arrive ahead of the UNLOAD acknowledgement.
-		 * Allow one further bounded receive, never a second post. */
+		if (!error) {
+			error = boot_offers(bus, children);
+			HV_TRACE(STREAM, t->offer_frames, t->offer_bytes, p->synic.last_status);
+		}
+		/* Even after a lost CONNECT reply the host might own the pages. */
 		if (t->owner == bus) {
 			unload = vmbus_transport_disconnect(bus);
-			if (unload && t->unloading)
-				unload = vmbus_transport_disconnect(bus);
 			HV_TRACE(UNLOAD, unload, p->synic.last_status, !unload);
 		}
 	}

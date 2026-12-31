@@ -80,6 +80,12 @@ struct vmbus_transport {
 	struct vmbus_softc *owner;
 	uint32_t version;
 	bool unloading;
+#ifdef HV_BOOT_CONTACT
+	/* A single reply budget covers all messages for a given request. */
+	uint64_t reply_start;
+	unsigned reply_polls, offer_frames, offer_bytes;
+	bool reply_timed;
+#endif
 };
 
 /* EISCONN retains all pages. Retry disconnect before disabling SynIC.

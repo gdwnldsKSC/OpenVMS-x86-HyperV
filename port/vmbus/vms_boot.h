@@ -17,6 +17,10 @@
 	X(FRAME, "frame outer=%x bytes=%u inner=%u") \
 	X(VERSION, "request version=%x reply_bytes=%u accepted=%u") \
 	X(POST, "post status=%x owner=%u") \
+	X(STREAM, "offer frames=%u last_bytes=%u status=%x") \
+	X(INVENTORY, "inventory error=%u primary=%u storage=%u") \
+	X(SELECTION, "selection complete=%u subchannels=%u channel=%u") \
+	X(DRAIN, "unload drained=%u") \
 	X(UNLOAD, "unload error=%u status=%x ack=%u") \
 	X(RESTORE, "restore error=%u retained=%u irqs=%u")
 #else

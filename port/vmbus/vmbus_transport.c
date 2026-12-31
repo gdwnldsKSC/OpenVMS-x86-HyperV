@@ -36,6 +36,15 @@
 #include "hyperv_machdep.h"
 #include "vms_boot.h"
 #define REPLY_TICKS 250000ULL	/* 25 ms at 100 ns per tick */
+
+static void
+begin_replies(struct vmbus_transport *t)
+{
+	t->reply_timed = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) &
+	    HV_REF_COUNT_AVAILABLE) != 0;
+	t->reply_start = t->reply_timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
+	t->reply_polls = 0;
+}
 #endif
 
 #define VMBUS_CONNID_MESSAGE	1
@@ -70,8 +79,15 @@ vmbus_post(void *arg, const void *data, size_t dsize)
 		memcpy(inprm->hc_data, data, dsize);
 		mb();
 		status = t->hypercall(t->arg, HYPERCALL_POST_MESSAGE, t->input.paddr);
-		if ((uint16_t)status == HYPERCALL_STATUS_SUCCESS)
+		if ((uint16_t)status == HYPERCALL_STATUS_SUCCESS) {
+#ifdef HV_BOOT_CONTACT
+			begin_replies(t);
+			if (((const struct vmbus_chanmsg_hdr *)data)->chm_type ==
+			    VMBUS_CHANMSG_TYPE_CHREQUEST)
+				t->offer_frames = t->offer_bytes = 0;
+#endif
 			return (0);
+		}
 		if ((uint16_t)status != HYPERCALL_INSUFFICIENT_BUFFERS)
 			return (EIO);
 		if (t->poll != NULL)
@@ -86,23 +102,38 @@ vmbus_post(void *arg, const void *data, size_t dsize)
  * reduces ambiguous responses to EISCONN. Never consume a different SINT. */
 static void
 trace_reply(struct vmbus_transport *t, const struct vmbus_message *copy,
-    int error, unsigned polls, bool timed, uint64_t start)
+    int error)
 {
 	const volatile struct vmbus_message *page = t->msg.vaddr;
-	uint64_t elapsed = timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - start : 0;
+	uint64_t elapsed;
 	unsigned i, slots = 0, inner = 0;
+	unsigned expected = VMBUS_CHANMSG_TYPE_CONNECT_RESP;
 
+	if (copy != NULL && !error)
+		inner = ((const struct vmbus_chanmsg_hdr *)copy->msg_data)->chm_type;
+	/* Avoid console output between individual offers and during a drain. */
+	if (t->unloading) {
+		expected = VMBUS_CHANMSG_TYPE_DISCONNECT_RESP;
+		if (!error && (inner == VMBUS_CHANMSG_TYPE_CHOFFER ||
+		    inner == VMBUS_CHANMSG_TYPE_CHOFFER_DONE ||
+		    inner == VMBUS_CHANMSG_TYPE_CONNECT_RESP))
+			return;
+	} else if (t->version) {
+		expected = VMBUS_CHANMSG_TYPE_CHOFFER_DONE;
+		if (!error && inner == VMBUS_CHANMSG_TYPE_CHOFFER) {
+			t->offer_frames++;
+			t->offer_bytes = copy->msg_dsize;
+			return;
+		}
+	}
+	elapsed = t->reply_timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - t->reply_start : 0;
 	for (i = 0; i < 16; ++i)
 		if (page[i].msg_type != HYPERV_MSGTYPE_NONE)
 			slots |= 1U << i;
-	HV_TRACE(RECEIVE, t->unloading ? VMBUS_CHANMSG_TYPE_DISCONNECT_RESP :
-	    VMBUS_CHANMSG_TYPE_CONNECT_RESP, error, slots);
-	HV_TRACE(WAIT, polls, timed, elapsed / 10);
-	if (copy != NULL) {
-		if (!error)
-			inner = ((const struct vmbus_chanmsg_hdr *)copy->msg_data)->chm_type;
+	HV_TRACE(RECEIVE, expected, error, slots);
+	HV_TRACE(WAIT, t->reply_polls, t->reply_timed, elapsed / 10);
+	if (copy != NULL)
 		HV_TRACE(FRAME, copy->msg_type, copy->msg_dsize, inner);
-	}
 }
 #endif
 
@@ -113,24 +144,30 @@ vmbus_receive_message(void *arg, struct vmbus_message *copy)
 {
 	struct vmbus_transport *t = arg;
 	volatile struct vmbus_message *msg = t->msg.vaddr;
+#ifndef HV_BOOT_CONTACT
 	unsigned left = t->polls;
-	int error = 0;
-#ifdef HV_BOOT_CONTACT
-	bool timed = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) != 0;
-	uint64_t start = timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
 #endif
+	int error = 0;
 
 	msg += VMBUS_SINT_MESSAGE;
+#ifdef HV_BOOT_CONTACT
+	/* A stream of immediately pending offers also consumes wall time. */
+	if (t->reply_timed && HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) -
+	    t->reply_start >= REPLY_TICKS) {
+		trace_reply(t, NULL, ETIMEDOUT);
+		return (ETIMEDOUT);
+	}
+#endif
 	while (msg->msg_type == HYPERV_MSGTYPE_NONE) {
 #ifdef HV_BOOT_CONTACT
 		/* Check the clock in batches and keep the hard iteration limit
 		 * even if the reference clock stops advancing. */
-		if (!left || (timed && !((t->polls - left) & 31) &&
-		    HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - start >= REPLY_TICKS)) {
-			trace_reply(t, NULL, ETIMEDOUT, t->polls - left, timed, start);
+		if (t->reply_polls >= t->polls || (t->reply_timed && !(t->reply_polls & 31) &&
+		    HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - t->reply_start >= REPLY_TICKS)) {
+			trace_reply(t, NULL, ETIMEDOUT);
 			return (ETIMEDOUT);
 		}
-		left--;
+		t->reply_polls++;
 #else
 		if (left-- == 0)
 			return (ETIMEDOUT);
@@ -152,7 +189,7 @@ vmbus_receive_message(void *arg, struct vmbus_message *copy)
 	    copy->msg_dsize > VMBUS_MSG_DSIZE_MAX)
 		error = EIO;
 #ifdef HV_BOOT_CONTACT
-	trace_reply(t, copy, error, t->polls - left, timed, start);
+	trace_reply(t, copy, error);
 #endif
 	return (error);
 }
@@ -342,6 +379,9 @@ vmbus_transport_disconnect(struct vmbus_softc *sc)
 	struct vmbus_transport *t;
 	struct vmbus_message msg;
 	int error;
+#ifdef HV_BOOT_CONTACT
+	unsigned drained = 0;
+#endif
 
 	if (sc == NULL || sc->signal != vmbus_signal || sc->arg == NULL)
 		return (EINVAL);
@@ -358,12 +398,35 @@ vmbus_transport_disconnect(struct vmbus_softc *sc)
 		if (error)
 			return (EISCONN);
 		t->unloading = true;
+#ifdef HV_BOOT_CONTACT
+	} else {
+		begin_replies(t);
+#endif
 	}
 
 	/* Win8.1+ UNLOAD_RESPONSE confirms the host released the pages.
 	 * A retry waits for the original reply without posting a second UNLOAD. */
+#ifdef HV_BOOT_CONTACT
+	/* A late CONNECT or an unfinished offer stream can precede the ACK.
+	 * Drain only known frames under the same time and iteration limits. */
+	for (;;) {
+		error = vmbus_receive_message(t, &msg);
+		hdr = (const struct vmbus_chanmsg_hdr *)msg.msg_data;
+		if (error || drained >= VMBUS_CHAN_MAX ||
+		    (hdr->chm_type != VMBUS_CHANMSG_TYPE_CONNECT_RESP &&
+		    hdr->chm_type != VMBUS_CHANMSG_TYPE_CHOFFER &&
+		    hdr->chm_type != VMBUS_CHANMSG_TYPE_CHOFFER_DONE))
+			break;
+		drained++;
+	}
+	if (drained)
+		HV_TRACE(DRAIN, drained, 0, 0);
+	if (error || msg.msg_dsize != sizeof(*hdr))
+		return (EISCONN);
+#else
 	error = vmbus_receive_message(t, &msg);
 	hdr = (const struct vmbus_chanmsg_hdr *)msg.msg_data;
+#endif
 	if (error || hdr->chm_type != VMBUS_CHANMSG_TYPE_DISCONNECT_RESP)
 		return (EISCONN);
 

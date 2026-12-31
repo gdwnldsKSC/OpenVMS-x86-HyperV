@@ -267,7 +267,7 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 		if (!error) {
 			sc->probed = true;	/* Never repeat a live exchange. */
 			error = vmbus_boot_contact(&sc->platform, t, &sc->bus,
-			    va, gpa, SMP$GL_ACTIVE_CPUS);
+			    &sc->children, va, gpa, SMP$GL_ACTIVE_CPUS);
 			trace_host();
 		}
 		if (t->owner != NULL || sc->platform.transport != NULL) {

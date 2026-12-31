@@ -44,24 +44,29 @@ def test(source, driver, output, embedded=False):
     rejected(dvd.validate_driver, image.replace(version+b" XBUS", other+b" XBUS"))
     if version != b"HVD1":
         rejected(dvd.validate_driver, image.replace(version+b" entry valid=", b" " * 17))
-    if version in (b"HVD4", b"HVD5", b"HVD6", b"HVD7"):
+    if version in (b"HVD4", b"HVD5", b"HVD6", b"HVD7", b"HVD8"):
         for mark in (b" preflight stage=", b" mapping error=", b" preflight result="):
             rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
         rejected(dvd.validate_driver, image.replace(version, b"HVD3"))
-    if version in (b"HVD5", b"HVD6", b"HVD7"):
+    if version in (b"HVD5", b"HVD6", b"HVD7", b"HVD8"):
         for mark in (b" NOVECTOR sentinel=", b" route shared_queue=", b" unit present="):
             rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
         rejected(dvd.validate_driver, image.replace(version, b"HVD4"))
-        for other in (b"HVD5", b"HVD6", b"HVD7"):
+        for other in (b"HVD5", b"HVD6", b"HVD7", b"HVD8"):
             if other != version:
                 rejected(dvd.validate_driver, image.replace(version+b" XBUS", other+b" XBUS"))
                 rejected(dvd.validate_driver, image.replace(version, other))
-    if version in (b"HVD6", b"HVD7"):
+    if version in (b"HVD6", b"HVD7", b"HVD8"):
         for mark in (b" contact guard=", b" contact error=", b" unload error=", b" restore error="):
             rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
-    if version == b"HVD7":
+    if version in (b"HVD7", b"HVD8"):
         for mark in (b" SINT2 polling=", b" receive expect=", b" wait polls=", b" frame outer="):
             rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
+    if version == b"HVD8":
+        for mark in (b" inventory error=%u primary=%u storage=%u",
+                     b" selection complete=%u subchannels=%u channel=%u"):
+            rejected(dvd.validate_driver, image.replace(version+mark, b" " * (4+len(mark))))
+            rejected(dvd.validate_driver, image.replace(version+mark, version+mark[:-1]+b"x"))
     if version == b"HVD4":
         rejected(dvd.validate_driver, image.replace(version, b"HVD5"))
     rejected(dvd.plan, bytes(512), image)
@@ -75,7 +80,7 @@ def test(source, driver, output, embedded=False):
         lines = records(new, *cfg)
         dvd.require(lines[:-8] == records(old, *cfg) and
                     sum(dvd.NAME in row for row in lines) == 1, "Bad configuration merge")
-        novector = version in (b"HVD4", b"HVD5", b"HVD6", b"HVD7")
+        novector = version in (b"HVD4", b"HVD5", b"HVD6", b"HVD7", b"HVD8")
         expected = ([b"units = 1", b"flags = NOVECTOR"] if novector else
                     [b"units = 129", b"num_vectors = 1"])
         dvd.require([s.strip() for s in lines[-8:]] == [
@@ -92,6 +97,8 @@ def test(source, driver, output, embedded=False):
             banner = b'$ write sys$output "HVD6 starting XBUS autoconfiguration (VMBus contact test)"'
         elif version == b"HVD7":
             banner = b'$ write sys$output "HVD7 starting XBUS autoconfiguration (VMBus reply test)"'
+        elif version == b"HVD8":
+            banner = b'$ write sys$output "HVD8 starting XBUS autoconfiguration (VMBus offer test)"'
         dvd.require(lines.pop(278) == dvd.SELECT and lines.pop(273) == banner and
                     lines == records(old, *startup), "Startup records lost or reordered")
         print("PASS  original configuration and startup records preserved in order")
@@ -130,5 +137,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "driver", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--embedded", action="store_true", help="Check an HVD2 through HVD7 image")
+    parser.add_argument("--embedded", action="store_true", help="Check an HVD2 through HVD8 image")
     test(**vars(parser.parse_args()))

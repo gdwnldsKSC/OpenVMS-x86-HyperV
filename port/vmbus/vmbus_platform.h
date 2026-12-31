@@ -22,10 +22,11 @@ int vmbus_platform_start(struct vmbus_platform *, struct vmbus_transport *,
 int vmbus_platform_stop(struct vmbus_platform *);
 
 #ifdef HV_BOOT_CONTACT
+struct vms_children;
 /* CONTACT build only. Keep all DMA pages resident if the platform or
  * transport still has an owner on return. No channel is ever opened. */
 int vmbus_boot_contact(struct vmbus_platform *, struct vmbus_transport *,
-    struct vmbus_softc *, uint64_t, uint64_t, unsigned);
+    struct vmbus_softc *, struct vms_children *, uint64_t, uint64_t, unsigned);
 #endif
 
 #ifdef VMBUS_KERNEL
