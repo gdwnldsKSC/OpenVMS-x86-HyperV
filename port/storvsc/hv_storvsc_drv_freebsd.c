@@ -637,6 +637,52 @@ hv_storvsc_request_sense(struct storvsc_softc *sc, const struct storvsc_lun *dev
 	}
 }
 
+/* Accept only complete, single-level LUNs representable on this primary.
+ * Both peripheral bus zero and flat addressing can name the same slot.
+ * Publish nothing if even the final entry is invalid or duplicated. */
+int
+hv_storvsc_report_luns(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, uint64_t *mask)
+{
+	struct scsi_report_luns cmd;
+	const uint8_t *p;
+	uint64_t bit, found = 0;
+	uint32_t length;
+	int ret;
+
+	if (mask != NULL)
+		*mask = 0;
+	if (io == NULL)
+		return (EINVAL);
+	memset(&io->result, 0, sizeof(io->result));
+	if (dev == NULL || dev->lun || mask == NULL)
+		return (EINVAL);
+	scsi_report_luns(&cmd, RPL_REPORT_DEFAULT, STORVSC_REPORT_LUNS_BYTES);
+	ret = storvsc_command(sc, dev, io, READ_TYPE, &cmd, sizeof(cmd),
+	    STORVSC_REPORT_LUNS_BYTES);
+	/* As with VPD, an underrun can carry the entire declared list. */
+	if (ret && (ret != EIO || io->result.srb_status != SRB_STATUS_DATA_OVERRUN ||
+	    io->result.scsi_status != SCSI_STATUS_OK || !io->result.residual))
+		return (ret);
+	p = io->data;
+	if (io->result.transferred < 8 || scsi_4btoul(p + 4))
+		return (EIO);
+	length = scsi_4btoul(p);
+	if ((length & 7) || length > io->result.transferred - 8)
+		return (EIO);
+	for (p += 8; length; length -= 8, p += 8) {
+		if ((p[0] != RPL_LUNDATA_ATYP_PERIPH && p[0] != RPL_LUNDATA_ATYP_FLAT) ||
+		    p[1] >= STORVSC_LUNS_PER_TARGET || p[2] || p[3] || scsi_4btoul(p + 4))
+			return (EIO);
+		bit = (uint64_t)1 << p[1];
+		if (found & bit)
+			return (EIO);
+		found |= bit;
+	}
+	*mask = found;
+	return (0);
+}
+
 static void
 storvsc_inquiry_string(char *dst, const uint8_t *src, size_t length)
 {

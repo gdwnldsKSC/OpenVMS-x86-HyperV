@@ -540,7 +540,41 @@ reconcile(struct hv_disks *set, struct hv_slot *slot)
 	return (true);
 }
 
-/* One batch per fork. The boot probe has its own page. Later scans
+/* Query the target through LUN zero even if no drive occupies that slot.
+ * Fall back to sequential INQUIRY on this target only. A missing or
+ * untrusted transport completion forbids reuse of the mapped buffer. */
+static int
+report_luns(struct hv_disks *set, struct storvsc_softc *stor,
+    const struct hyperv_dma *dma, bool *changed)
+{
+	struct storvsc_lun dev = { 0 };
+	struct storvsc_io io = { 0 };
+	int error;
+
+	set->target_mask = UINT64_MAX;
+	if (stor->hs_props.max_transfer_bytes < STORVSC_REPORT_LUNS_BYTES)
+		return (0);
+	error = hyperv_dma_io(dma, 0, STORVSC_REPORT_LUNS_BYTES, &io);
+	if (error)
+		return (error);
+	dev.target_id = set->next / HV_LUNS;
+	memset(io.data, 0xff, io.length);
+	error = hv_storvsc_report_luns(stor, &dev, &io, &set->target_mask);
+	if (!error)
+		return (0);
+	error = resolve_sense(stor, &dev, dma, &io.result, error);
+	if (error == EISCONN || stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
+		return (error);
+	/* This command may have consumed a medium change on LUN zero.
+	 * A successful fallback TUR must not hide it from a valid volume. */
+	*changed = unready(&io.result) ||
+	    (io.result.scsi_status == 2 && !current(&io.result));
+	set->target_mask = UINT64_MAX;
+	return (0);
+}
+
+/* One target and at most HV_SCAN_BATCH actual INQUIRYs per fork.
+ * The boot probe has its own page. Later scans
  * borrow the worker's idle data mapping, even on an initially empty bus.
  * Publish only after the final probe on a still-connected channel. */
 int
@@ -549,7 +583,8 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 	struct storvsc_io io = { 0 };
 	bool boot = set->storage == NULL;
 	const struct hyperv_dma *dma = boot ? &set->probe : &set->data;
-	unsigned i;
+	unsigned count = 0, lun;
+	bool changed = false;
 	int error;
 
 	if (set->commit == HV_DISKS)
@@ -569,15 +604,34 @@ hv_disk_scan(struct hv_disks *set, struct storvsc_softc *stor)
 	error = hyperv_dma_io(dma, 0, INQUIRY_BYTES, &io);
 	if (error)
 		return (error);
-	for (i = 0; i < HV_SCAN_BATCH && set->next < HV_DISKS; i++, set->next++) {
+	if (set->next < HV_DISKS && set->next % HV_LUNS == 0) {
+		error = report_luns(set, stor, dma, &changed);
+		if (error)
+			return (error);
+	}
+	for (lun = set->next % HV_LUNS; lun < HV_LUNS && set->next < HV_DISKS;
+	    lun++, set->next++) {
+		struct hv_slot *slot = &set->slot[set->next];
+
+		if (!(set->target_mask & ((uint64_t)1 << lun))) {
+			/* Reconcile omissions, including a now-empty target, only
+			 * when the entire scan has finished. */
+			slot->detected = slot->uncertain = false;
+			continue;
+		}
+		if (count == HV_SCAN_BATCH)
+			break;
+		count++;
 		error = probe_one(set, stor, &io, dma);
 		if (stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
 			return (error ? error : EIO);
 		if (error) {
 			if (boot || error == EISCONN)
 				return (error);
-			set->slot[set->next].uncertain = true;
-		}
+			slot->uncertain = true;
+		} else if (!lun && changed && slot->present && slot->detected &&
+		    same_drive(&slot->lun, &slot->candidate))
+			slot->uncertain = true;
 	}
 	if (set->next < HV_DISKS)
 		return (0);

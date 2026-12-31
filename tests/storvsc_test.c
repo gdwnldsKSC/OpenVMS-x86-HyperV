@@ -25,6 +25,8 @@ struct scsi_peer {
 	unsigned lun, length;
 	const uint8_t *vpd;
 	unsigned vpd_bytes;
+	const uint8_t *report;
+	unsigned report_bytes;
 	enum io_reply reply;
 };
 
@@ -127,7 +129,8 @@ scsi_step(void *arg)
 
 	vstor = packet + hlen;
 	cdb = vstor + 28;
-	cdb_len = (disk->cdb[0] >> 5) == 0 ? 6 : (disk->cdb[0] >> 5) == 4 ? 16 : 10;
+	cdb_len = (disk->cdb[0] >> 5) == 0 ? 6 : (disk->cdb[0] >> 5) == 4 ? 16 :
+	    disk->cdb[0] == 0xa0 ? 12 : 10;
 	CHECK(word(vstor) == 3 && word(vstor + 4) == 1 && word(vstor + 8) == 0);
 	CHECK(word(vstor + 12) == size - 12);
 	CHECK(word(vstor + 16) == (0x0005022a | (disk->lun << 24)));
@@ -170,6 +173,11 @@ scsi_step(void *arg)
 			data[7] = 10;
 			data[12] = 0x28;
 		}
+		break;
+	case 0xa0:
+		CHECK(!disk->lun && actual == 520 && disk->report && disk->report_bytes <= actual);
+		actual = disk->report_bytes;
+		memcpy(data, disk->report, actual);
 		break;
 	case 0x12:
 		if (cdb[1] == 1) {
@@ -255,9 +263,9 @@ scsi_step(void *arg)
 		reply[46] = data_out ? 7 : 2;
 		reply[51] = 10;
 		reply[56] = data_out ? 0x27 : 0x3a;
-		if (cdb[0] == 0x35 || (cdb[1] & 8)) {
+		if (cdb[0] == 0x35 || cdb[0] == 0xa0 || (cdb[1] & 8)) {
 			reply[46] = 5;	/* ILLEGAL REQUEST */
-			reply[56] = cdb[0] == 0x35 ? 0x20 : 0x24;
+			reply[56] = (cdb[1] & 8) ? 0x24 : 0x20;
 		}
 		actual = 0;
 		break;
@@ -334,6 +342,96 @@ exercise_notices(struct storvsc_softc *sc, struct scsi_peer *disk,
 	CHECK(result.srb_status == 1 && sc->hs_rescan == 1 && sc->hs_xactid == id + 2);
 	CHECK(vmbus_txbr_empty(&host->tx) && vmbus_rxbr_empty(&host->rx));
 	sc->hs_rescan = 0;
+}
+
+static void
+exercise_report_luns(struct storvsc_softc *sc, struct scsi_peer *disk,
+    struct storvsc_lun *dev, struct storvsc_io *io)
+{
+	static const uint8_t report[12] = { 0xa0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 0, 0 };
+	uint8_t data[520] = { 0 };
+	uint64_t start = sc->hs_xactid, mask = UINT64_MAX;
+	unsigned i;
+
+	disk->cdb = report;
+	disk->length = sizeof(data);
+	disk->report = data;
+	disk->report_bytes = 8;
+	disk->reply = GOOD_IO;
+	CHECK(hv_storvsc_report_luns(sc, NULL, io, &mask) == EINVAL && !mask);
+	CHECK(hv_storvsc_report_luns(sc, dev, NULL, &mask) == EINVAL);
+	CHECK(hv_storvsc_report_luns(sc, dev, io, NULL) == EINVAL);
+	dev->lun = 1;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EINVAL);
+	dev->lun = 0;
+	io->length = 519;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EINVAL);
+	io->length = MAX_IO;
+	io->page_count = 1;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EINVAL);
+	io->page_count = FRAMES;
+	CHECK(sc->hs_xactid == start && vmbus_rxbr_empty(&disk->host->rx));
+
+	/* An empty report still requires the complete eight-byte header. */
+	CHECK(!hv_storvsc_report_luns(sc, dev, io, &mask) && !mask);
+	disk->report_bytes = 7;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+
+	/* Out of order, both peripheral and flat addressing, no LUN zero. */
+	data[3] = 24;
+	data[9] = 63;
+	data[16] = 0x40;
+	data[17] = 2;
+	data[25] = 32;
+	disk->report_bytes = 32;
+	disk->reply = SHORT_DESC;
+	CHECK(!hv_storvsc_report_luns(sc, dev, io, &mask));
+	CHECK(mask == 0x8000000100000004ULL && io->result.srb_status == 0x12);
+	CHECK(io->result.transferred == 32 && io->result.residual == 488);
+	disk->report_bytes--;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	disk->report_bytes++;
+	disk->reply = GOOD_IO;
+	data[3] = 23;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[3] = 24;
+	data[7] = 1;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[7] = 0;
+
+	/* A bad last entry must discard the entire list, including valid
+	 * earlier entries. Duplicate encodings can name the same LUN. */
+	data[25] = 2;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[25] = 64;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[25] = 1;
+	data[24] = 1;		/* nonzero bus */
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[24] = 0x41;	/* flat address beyond the supported range */
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[24] = 0x80;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[24] = 0;
+	data[31] = 1;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+
+	memset(data, 0, sizeof(data));
+	data[2] = 2;	/* big-endian list length, excluding the header */
+	for (i = 0; i < 64; i++)
+		data[9 + 8 * i] = i;
+	disk->report_bytes = sizeof(data);
+	memset(io->data - 1, 0xa5, sizeof(data) + 2);
+	CHECK(!hv_storvsc_report_luns(sc, dev, io, &mask) && mask == UINT64_MAX);
+	CHECK(io->data[-1] == 0xa5 && io->data[520] == 0xa5);
+	data[3] = 8;	/* 65 entries cannot fit this allocation */
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	data[3] = 0;
+	disk->reply = SENSE;
+	CHECK(hv_storvsc_report_luns(sc, dev, io, &mask) == EIO && !mask);
+	CHECK(io->result.scsi_status == 2 && io->result.sense[2] == 5 &&
+	    io->result.sense[12] == 0x20 && !io->result.transferred);
+	disk->report = NULL;
 }
 
 static void
@@ -795,6 +893,7 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 	sc->hs_wait = scsi_step;
 	sc->hs_wait_arg = &disk;
 	exercise_notices(sc, &disk, &dev);
+	exercise_report_luns(sc, &disk, &dev, &io);
 
 	for (disk.lun = 0; disk.lun <= 1; disk.lun++) {
 		dev.lun = disk.lun;
@@ -1112,6 +1211,7 @@ main(void)
 	exercise(&sc, 0x0402, 4, TEST_SCSI, 0, 7);
 	exercise(&sc, 0x0200, 5, TEST_SCSI, 0, 8);
 	puts("PASS  VSTOR 6.2, 6.0, 5.1, 4.2 and 2.0 with channel properties");
+	puts("PASS  REPORT LUNS empty, sparse and full lists, malformed entries and rejection");
 	puts("PASS  INQUIRY, READ CAPACITY(10) and READ(10) on disk and DVD");
 	puts("PASS  VPD serial numbers, LU designator ranking, short replies and malformed pages");
 	puts("PASS  TEST UNIT READY, autosense, explicit REQUEST SENSE and short replies on disk and DVD");

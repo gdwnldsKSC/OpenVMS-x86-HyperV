@@ -94,6 +94,12 @@ int hv_storvsc_test_unit_ready(struct storvsc_softc *, const struct storvsc_lun 
 #define STORVSC_REQUEST_SENSE_BYTES 18U
 int hv_storvsc_request_sense(struct storvsc_softc *, const struct storvsc_lun *,
     struct storvsc_io *);
+/* Address LUN zero on one target. The bitmap is valid only on success.
+ * A complete empty inventory succeeds and sets no bits. */
+#define STORVSC_LUNS_PER_TARGET 64U
+#define STORVSC_REPORT_LUNS_BYTES (8U + 8U * STORVSC_LUNS_PER_TARGET)
+int hv_storvsc_report_luns(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint64_t *);
 int hv_storvsc_inquiry(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
 /* Query one page. EOPNOTSUPP means no usable identifier in a valid

@@ -12,7 +12,7 @@
 /* FreeBSD StorVSC has two targets and 64 LUNs per target. Keep controller
  * unit zero separate and give each address a stable OpenVMS unit number. */
 #define HV_TARGETS 2
-#define HV_LUNS 64
+#define HV_LUNS STORVSC_LUNS_PER_TARGET
 #define HV_DISKS (HV_TARGETS * HV_LUNS)
 #define HV_UNITS (1 + HV_DISKS)
 #define HV_SCAN_BATCH 8
@@ -47,6 +47,7 @@ struct hv_disks {
 	struct storvsc_softc *storage;
 	CPU *cpu;
 	volatile uint32_t enabled;
+	uint64_t target_mask;	/* Current target only, refreshed on every sweep. */
 	unsigned next, commit, found, unsupported, empty;
 	uint32_t max_transfer;
 };

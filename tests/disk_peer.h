@@ -10,11 +10,11 @@
 
 enum disk_command {
 	PEER_RW, PEER_FLUSH, PEER_TUR, PEER_SENSE, PEER_RC10, PEER_RC16, PEER_INQUIRY,
-	PEER_DEVICE_ID, PEER_SERIAL
+	PEER_DEVICE_ID, PEER_SERIAL, PEER_REPORT
 };
 
 struct disk_request {
-	unsigned target, lun, sector;
+	unsigned target, lun, sector, listed;
 	uint64_t lba;	/* starting LBA for I/O, last LBA for capacity replies */
 	uint32_t blocks;
 	bool writing, fua;
@@ -189,7 +189,8 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		{ 16, 32, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } },
 		{ 6, 36, { 0x12, 0, 0, 0, 36 } },
 		{ 6, 512, { 0x12, 1, 0x83, 2, 0, 0 } },
-		{ 6, 512, { 0x12, 1, 0x80, 2, 0, 0 } }
+		{ 6, 512, { 0x12, 1, 0x80, 2, 0, 0 } },
+		{ 12, 520, { 0xa0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 0, 0 } }
 	};
 	const struct disk_request *req;
 	uint8_t packet[32 + 8 * DISK_FRAMES + 64], reply[80] = { 0 };
@@ -308,6 +309,12 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		control->fault = FAIL_CLOSE;
 		break;
 	case DISK_SHORT:
+		if (req->command == PEER_REPORT) {
+			memset(data, 0, bytes);
+			data[3] = 16;	/* Only LUN zero made it across. */
+			bytes = 16;
+			break;
+		}
 		CHECK(req->writing && req->blocks > 1);
 		bytes -= req->sector;
 		break;
@@ -321,7 +328,17 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		bytes = 0;
 		break;
 	case DISK_OK:
-		if (req->command == PEER_INQUIRY) {
+		if (req->command == PEER_REPORT) {
+			CHECK(!req->lun && req->listed <= 3);
+			memset(data, 0, bytes);
+			bytes = 8;
+			for (i = 0; i < 2; i++)
+				if (req->listed & (1U << i)) {
+					data[bytes + 1] = i;
+					bytes += 8;
+				}
+			data[3] = bytes - 8;
+		} else if (req->command == PEER_INQUIRY) {
 			if (!req->blocks) {
 				reply[30] = 8;	/* SRB_STATUS_NO_DEVICE */
 				bytes = 0;

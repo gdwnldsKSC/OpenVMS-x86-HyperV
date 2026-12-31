@@ -5,6 +5,7 @@
 /* Stand-ins live in this image only. No executive calls, real interrupts,
  * physical mappings, MSRs or host traffic. Run once for each vector path. */
 #include "vms_disk.h"
+#include "disk_test.h"
 #include <devdef.h>
 #include <adpdef.h>
 #include <busdef.h>
@@ -58,12 +59,13 @@ void test_vmbus_children(void);
 void test_qio(struct hv_unit *, unsigned *, bool);
 void test_flush_loss(struct hv_unit *);
 void test_sense_loss(struct hv_unit *);
-void child_test_start(struct vmbus_transport *, unsigned);
+void child_test_start(struct vmbus_transport *, unsigned, bool);
 void child_test_stop(struct vmbus_transport *);
 void child_test_stage(unsigned);
 void child_bad_page(void);
 void child_identity(unsigned, uint8_t, uint8_t, uint8_t);
-void child_inventory(unsigned);
+void child_inventory(unsigned, enum disk_reply);
+void child_stale_report(void);
 void child_scanned(void);
 void child_notify(unsigned);
 void child_during_io(unsigned);
@@ -156,7 +158,7 @@ vmbus_vms_start(struct vmbus_platform *p, struct vmbus_transport *t,
 	CHECK(irq == idb.idb$ps_auxstruc && ops == &irq->ops);
 	CHECK(p->transport == NULL && !guest_id && t->polls && t->msg.vaddr == t);
 	p->transport = t;
-	child_test_start(t, ++starts);
+	child_test_start(t, ++starts, hotplug);
 	if (hotplug && starts == 4) {
 		uint64_t (*call)(void *, uint64_t, uint64_t) = t->hypercall;
 
@@ -264,12 +266,55 @@ notify_bus(VEC *vec, unsigned operation)
 static void
 run_scan(unsigned mask)
 {
-	unsigned n;
-
-	child_inventory(mask);
-	for (n = 0; n < HV_DISKS; n += HV_SCAN_BATCH)
-		run_fork();
+	child_inventory(mask, DISK_OK);
+	run_fork();	/* listed LUNs on target zero */
+	run_fork();	/* empty target one */
 	child_scanned();
+}
+
+static void
+test_fallback(VEC *vec)
+{
+	struct hv_unit *first = &slots[1], *second = &slots[2];
+	UCB *a = (UCB *)first, *b = (UCB *)second;
+	unsigned original = first->generation, other = second->generation;
+	unsigned i;
+
+	/* A short reply on target zero lists only LUN zero. The sequential
+	 * fallback must find LUN one. Target one still reports an empty list. */
+	notify_bus(vec, 11);
+	child_inventory(3, DISK_SHORT);
+	for (i = 0; i < HV_LUNS; i += HV_SCAN_BATCH)
+		run_fork();
+	run_fork();
+	child_scanned();
+	CHECK(!pending && a->ucb$v_valid && b->ucb$v_valid);
+	CHECK(first->generation == original && second->generation == other);
+
+	/* The fallback is local to this scan. Remove LUN zero while a
+	 * valid report addressed to it still lists LUN one. */
+	notify_bus(vec, 11);
+	run_scan(2);
+	CHECK(!pending && !a->ucb$v_online && b->ucb$v_valid && second->generation == other);
+	notify_bus(vec, 11);
+	run_scan(3);
+	hot_read(first, true);
+	puts("PASS  truncated report falls back on one target, empty and missing LUN zero recovery");
+
+	/* A change reported on LUN zero must survive a successful fallback. */
+	notify_bus(vec, 11);
+	child_inventory(3, DISK_CHANGE);
+	for (i = 0; i < HV_LUNS; i += HV_SCAN_BATCH)
+		run_fork();
+	CHECK(a->ucb$v_valid);	/* do not publish a partial sweep */
+	run_fork();
+	child_scanned();
+	CHECK(!pending && !a->ucb$v_valid && b->ucb$v_valid && second->generation == other);
+	CHECK(!first->disk.ucb$q_maxblock_64);
+	notify_bus(vec, 11);
+	run_scan(3);
+	hot_read(first, true);
+	puts("PASS  REPORT LUNS media change survives fallback without invalidating neighbors");
 }
 
 static void
@@ -369,16 +414,17 @@ test_hotplug(VEC *vec)
 	notify_bus(vec, 11);
 	notify_bus(vec, 11);
 	CHECK(queued == before + 1 && !b->ucb$v_online);
-	child_inventory(3);
+	child_inventory(3, DISK_OK);
 	run_fork();
 	/* No publication halfway through a sweep. A new data request
 	 * waits without a second consumer on the serialized channel. */
 	CHECK(!b->ucb$v_online && !added->lun);
+	CHECK(((UCB *)&slots[128])->ucb$v_online);
 	hot_park(first);
-	for (n = HV_SCAN_BATCH; n < HV_DISKS; n += HV_SCAN_BATCH)
-		run_fork();
+	run_fork();
 	child_scanned();
 	CHECK(!pending && b->ucb$v_online && !b->ucb$v_valid);
+	CHECK(!((UCB *)&slots[128])->ucb$v_online && !slots[128].lun->blocks);
 	CHECK(first->generation == generation && a->ucb$v_valid);
 	hot_resume();
 	hot_read(added, true);
@@ -406,11 +452,10 @@ test_hotplug(VEC *vec)
 	 * The new drive must not replace a mounted volume in the same slot. */
 	b->ucb$l_devchar |= DEV$M_MNT;
 	notify_bus(vec, 2);
-	child_inventory(0);
+	child_inventory(0, DISK_OK);
 	run_fork();
 	notify_bus(vec, 11);
-	for (n = HV_SCAN_BATCH; n < HV_DISKS; n += HV_SCAN_BATCH)
-		run_fork();
+	run_fork();
 	child_scanned();
 	CHECK(!a->ucb$v_online && !b->ucb$v_online && pending);
 	run_scan(3);
@@ -432,7 +477,7 @@ test_hotplug(VEC *vec)
 	run_scan(3);
 	CHECK(!pending && a->ucb$v_valid && b->ucb$v_valid);
 	/* A burst larger than the idle receive budget must yield before
-	 * the first INQUIRY. One interrupt suffices for all 65 hints. */
+	 * the first REPORT LUNS. One interrupt suffices for all 65 hints. */
 	for (n = 0; n < 65; n++)
 		child_notify(11);
 	vec->vec$ps_isr_pd(&idb, idb.idb$l_vector);
@@ -580,9 +625,11 @@ main(void)
 	child_test_stage(3);
 	CHECK(!slots[1].lun && unit.ucb$b_devclass == DC$_BUS && !pending);
 	CHECK(UNIT());
-	for (n = 0; n < HV_DISKS; n += HV_SCAN_BATCH) {
+	/* Two batches for the 14 reported LUNs on target zero and one
+	 * for target one. The other runs use the full sequential walk. */
+	for (n = 0; n < (hotplug ? 3 : HV_DISKS / HV_SCAN_BATCH); n++) {
 		CHECK(!slots[1].lun && pending);
-		if (!discover && n == HV_SCAN_BATCH) {
+		if (!discover && n == 1) {
 			((UCB *)&slots[5])->ucb$v_power = 1;
 			((UCB *)&slots[1])->ucb$l_crb = NULL;
 		}
@@ -603,6 +650,7 @@ main(void)
 	register_disk(HV_DISKS);	/* last slot arrives after discovery */
 	check_disks();
 	if (!discover) {
+		puts("PASS  rejected REPORT LUNS on both targets, 128 sequential inquiries");
 		puts("PASS  sparse SCSI discovery, sense handling, probe retention and retry");
 		puts("PASS  boot readiness, unit attention retry, explicit sense and empty optical UCB");
 		puts("PASS  disk ownership revalidation after a controller or power change");
@@ -612,8 +660,17 @@ main(void)
 	CHECK(CTRL() && UNIT() && !pending && !unit.ucb$v_online);
 	CHECK(requests == discover && starts == 4 && allocations == 4);
 	if (hotplug) {
+		puts("PASS  REPORT LUNS sparse boot, 15 inquiries, long gaps and flat LUN 63");
 		test_hotplug(vec);
+		test_fallback(vec);
 		test_identity(vec);
+		notify_bus(vec, 11);
+		child_stale_report();
+		run_fork();
+		disk_done(1);
+		CHECK(!pending && !((UCB *)&slots[1])->ucb$v_online &&
+		    !((UCB *)&slots[2])->ucb$v_online);
+		puts("PASS  stale REPORT LUNS completion stops discovery and retains DMA");
 		return (EXIT_SUCCESS);
 	}
 	if (sense_loss) {

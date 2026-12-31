@@ -8,7 +8,7 @@
 
 enum lun_phase {
 	LUN_INQUIRY, LUN_DEVICE_ID, LUN_SERIAL, LUN_READY, LUN_SENSE, LUN_RETRY,
-	LUN_CAPACITY, LUN_CAPACITY16
+	LUN_CAPACITY, LUN_CAPACITY16, LUN_REPORT
 };
 
 struct lun_identity {
@@ -22,9 +22,9 @@ static const struct lun_identity first_drive = { 1, 'A', 1 };
 struct lun_peer {
 	uint64_t pfn;
 	uint64_t page[4096 / 8];
-	unsigned inquiries, vpd, ready, senses, capacities, wide;
+	unsigned reports, inquiries, vpd, ready, senses, capacities, wide;
 	enum lun_phase next;
-	bool fail_io;
+	bool fail_io, sparse;
 };
 
 static void
@@ -91,10 +91,14 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		{ 18, 6, { 3, 0, 0, 0, 18, 0 } },
 		{ 0, 6, { 0 } },
 		{ 8, 10, { 0x25 } },
-		{ 32, 16, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } }
+		{ 32, 16, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } },
+		{ 520, 12, { 0xa0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 0, 0 } }
 	};
 	static const unsigned media[] = { 0, 4, 8, 10, 11, 12, 13, 14, 15, 16, 127 };
-	enum lun_phase phase = peer->next;
+	static const uint8_t listed[] = { 0, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 127 };
+	unsigned first_count = peer->sparse ? sizeof(listed) - 1 : 64;
+	enum lun_phase phase = peer->next == LUN_INQUIRY && peer->reports < 2 &&
+	    peer->inquiries == peer->reports * first_count ? LUN_REPORT : peer->next;
 	unsigned actual = probes[phase].bytes, hlen = actual ? 40 : 16;
 	uint8_t packet[40 + 64], reply[80] = { 0 };
 	uint8_t *data = (uint8_t *)peer->page;
@@ -128,8 +132,14 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 	CHECK(memcmp(vstor + 28, probes[phase].cdb, sizeof(probes[phase].cdb)) == 0);
 	if (modern)
 		CHECK(word(vstor + 52) == (actual ? 0x48 : 8));
-	if (phase != LUN_INQUIRY)
-		CHECK(index + 1 == peer->inquiries);
+	if (phase == LUN_REPORT)
+		CHECK(index == peer->reports * 64);
+	else {
+		unsigned pos = phase == LUN_INQUIRY ? peer->inquiries : peer->inquiries - 1;
+
+		CHECK(pos < (peer->sparse ? sizeof(listed) : 128));
+		CHECK(index == (peer->sparse ? listed[pos] : pos));
+	}
 
 	put(reply, 0x0002000b);
 	put(reply + 4, (16 + size) / 8);
@@ -138,8 +148,27 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 	reply[30] = 1;
 	memset(data, 0, actual);
 	peer->next = LUN_INQUIRY;
-	if (phase == LUN_INQUIRY) {
-		CHECK(index == peer->inquiries);
+	if (phase == LUN_REPORT) {
+		peer->reports++;
+		if (!peer->sparse) {
+			if (index == 0)
+				lun_sense(reply, 5, 0x20);	/* unsupported opcode */
+			else
+				reply[30] = 6;			/* invalid request */
+			actual = 0;
+		} else if (index == 0) {
+			/* Return peripheral addresses in reverse probe order. */
+			data[3] = first_count * 8;
+			for (i = 0; i < first_count; i++)
+				data[9 + i * 8] = listed[first_count - 1 - i];
+			actual = 8 + data[3];
+		} else {
+			data[3] = 8;
+			data[8] = 0x40;	/* flat address, only the last slot */
+			data[9] = 63;
+			actual = 16;
+		}
+	} else if (phase == LUN_INQUIRY) {
 		peer->inquiries++;
 		if (peer->fail_io && index == 1) {
 			CHECK(peer->capacities == 1);

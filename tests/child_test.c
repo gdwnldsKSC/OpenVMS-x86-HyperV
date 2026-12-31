@@ -26,6 +26,7 @@ static struct {
 		bool armed;
 		unsigned mask, index;
 		enum disk_command phase;
+		enum disk_reply report;
 	} scan;
 	bool probing;
 	enum scenario scenario;
@@ -39,7 +40,8 @@ static bool
 scan_complete(void)
 {
 	/* Fourteen eligible drives, one usable page 83 and thirteen fallbacks. */
-	return (host.lun.inquiries == 128 && host.lun.vpd == 27 &&
+	return (host.lun.reports == 2 && host.lun.inquiries == (host.lun.sparse ? 15 : 128) &&
+	    host.lun.vpd == 27 &&
 	    host.lun.ready == 16 && host.lun.senses == 2 &&
 	    host.lun.capacities == 11 && host.lun.wide == 8 && host.lun.next == LUN_INQUIRY);
 }
@@ -216,19 +218,20 @@ child_bad_page(void)
 }
 
 void
-child_inventory(unsigned mask)
+child_inventory(unsigned mask, enum disk_reply report)
 {
 	CHECK(host.disk.mapped && !host.probing && !host.scan.armed && mask <= 3);
 	host.scan.mask = mask;
 	host.scan.index = 0;
-	host.scan.phase = PEER_INQUIRY;
+	host.scan.phase = PEER_REPORT;
+	host.scan.report = report;
 	host.scan.armed = true;
 }
 
 void
 child_scanned(void)
 {
-	CHECK(host.scan.armed && host.scan.index == 128 && host.scan.phase == PEER_INQUIRY);
+	CHECK(host.scan.armed && host.scan.index == 128 && host.scan.phase == PEER_REPORT);
 	CHECK(!host.disk.calls && !host.disk.count && !host.disk.notify);
 	host.scan.armed = false;
 }
@@ -250,27 +253,47 @@ inventory_step(void)
 	req->blocks = present ? 4096 : 0;
 	req->sector = 512;
 	req->reply = DISK_OK;
-	if (req->command == PEER_RC10)
+	if (req->command == PEER_REPORT && index == 0) {
+		req->listed = host.scan.mask;
+		req->reply = host.scan.report;
+	} else if (req->command == PEER_RC10)
 		req->lba = req->blocks - 1;
 	host.disk.count = 1;
 	disk_step(&host.storage, &host.disk, &host.control);
 	CHECK(host.disk.calls == 1);
 	host.disk.count = host.disk.calls = 0;
-	if (present && req->command == PEER_INQUIRY)
+	if (req->command == PEER_REPORT) {
+		if (index == 64) {
+			/* Target one has become empty since the boot scan. */
+			host.scan.index = 128;
+			return;
+		}
+		CHECK(index == 0);
+	} else if (present && req->command == PEER_INQUIRY) {
 		host.scan.phase = PEER_DEVICE_ID;
-	else if (req->command == PEER_DEVICE_ID && host.disk.identity[index].truncated) {
-		host.scan.index++;
-		host.scan.phase = PEER_INQUIRY;
-	} else if (req->command == PEER_DEVICE_ID && !host.disk.identity[index].naa)
-		host.scan.phase = PEER_SERIAL;
-	else if (req->command == PEER_DEVICE_ID || req->command == PEER_SERIAL)
+		return;
+	} else if (req->command == PEER_DEVICE_ID && !host.disk.identity[index].truncated) {
+		host.scan.phase = host.disk.identity[index].naa ? PEER_TUR : PEER_SERIAL;
+		return;
+	} else if (req->command == PEER_SERIAL) {
 		host.scan.phase = PEER_TUR;
-	else if (req->command == PEER_TUR)
+		return;
+	} else if (req->command == PEER_TUR) {
 		host.scan.phase = PEER_RC10;
-	else {
-		host.scan.index++;
-		host.scan.phase = PEER_INQUIRY;
+		return;
+	} else
+		index++;
+
+	/* A bad report must probe every slot on this target, even if
+	 * the first entry looked plausible. Otherwise expect only listed LUNs. */
+	if (host.scan.report == DISK_OK) {
+		while (index < 2 && !(host.scan.mask & (1U << index)))
+			index++;
+		if (index >= 2)
+			index = 64;
 	}
+	host.scan.index = index;
+	host.scan.phase = index == 64 ? PEER_REPORT : PEER_INQUIRY;
 }
 
 static uint64_t
@@ -355,10 +378,11 @@ prepare(struct vmbus_transport *t, enum scenario scenario)
 
 /* The controller drives four attempts through its registered callbacks. */
 void
-child_test_start(struct vmbus_transport *t, unsigned attempt)
+child_test_start(struct vmbus_transport *t, unsigned attempt, bool sparse)
 {
 	prepare(t, attempt == 1 ? CONTACT_TIMEOUT : attempt == 2 ? RETAIN_RINGS :
 	    attempt == 3 ? RETAIN_PROBE : NORMAL);
+	host.lun.sparse = sparse && attempt == 4;
 }
 
 void
@@ -391,7 +415,8 @@ child_test_stage(unsigned attempt)
 	CHECK(host.storage.accepted == 0x0600 && host.storage.calls == 5);
 	if (attempt == 2 || attempt == 3) {
 		if (attempt == 3)
-			CHECK(host.probing && host.lun.inquiries == 2 && host.lun.capacities == 1);
+			CHECK(host.probing && host.lun.reports == 1 && host.lun.inquiries == 2 &&
+			    host.lun.capacities == 1);
 		CHECK(!bus->primary->ch_opened && bus->primary->ch_bufring_gpadl);
 		CHECK(strcmp(host.control.trace, "QGSSSSOCD") == 0);
 		host.control.fault = OK;
@@ -442,6 +467,12 @@ next_command(unsigned target, unsigned lun, enum disk_command command, enum disk
 	req->command = command;
 	req->reply = reply;
 	return (req);
+}
+
+void
+child_stale_report(void)
+{
+	next_command(0, 0, PEER_REPORT, DISK_STALE);
 }
 
 void

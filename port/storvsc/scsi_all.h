@@ -68,6 +68,21 @@ struct scsi_inquiry
 #define	SVPD_ID_NAA_IEEE_REG		0x05
 #define	SVPD_ID_NAA_IEEE_REG_EXT	0x06
 
+struct scsi_report_luns
+{
+	uint8_t opcode;
+	uint8_t reserved1;
+#define	RPL_REPORT_DEFAULT	0x00
+	uint8_t select_report;
+	uint8_t reserved2[3];
+	uint8_t length[4];
+	uint8_t reserved3;
+	uint8_t control;
+};
+
+#define	RPL_LUNDATA_ATYP_PERIPH	0x00
+#define	RPL_LUNDATA_ATYP_FLAT	0x40
+
 struct scsi_sync_cache
 {
 	uint8_t opcode;
@@ -138,6 +153,7 @@ struct scsi_read_capacity_data_long
 	uint8_t reserved[16];
 };
 
+typedef char check_report_luns[sizeof(struct scsi_report_luns) == 12 ? 1 : -1];
 typedef char check_request_sense[sizeof(struct scsi_request_sense) == 6 ? 1 : -1];
 typedef char check_test_unit_ready[sizeof(struct scsi_test_unit_ready) == 6 ? 1 : -1];
 typedef char check_rw_16[sizeof(struct scsi_rw_16) == 16 ? 1 : -1];
@@ -154,6 +170,7 @@ typedef char check_capacity_long[sizeof(struct scsi_read_capacity_data_long) == 
 #define	READ_16			0x88
 #define	WRITE_16		0x8A
 #define	SERVICE_ACTION_IN	0x9E
+#define	REPORT_LUNS		0xA0
 #define	SHORT_INQUIRY_LENGTH	36
 #define	SCSI_STATUS_OK			0x00
 #define	SCSI_STATUS_CHECK_COND		0x02
@@ -211,6 +228,7 @@ void scsi_request_sense(struct scsi_request_sense *, uint8_t);
 void scsi_inquiry(struct scsi_inquiry *, uint16_t, int, uint8_t);
 void scsi_read_capacity(struct scsi_read_capacity *);
 void scsi_read_capacity_16(struct scsi_read_capacity_16 *, uint32_t);
+void scsi_report_luns(struct scsi_report_luns *, uint8_t, uint32_t);
 void scsi_synchronize_cache(struct scsi_sync_cache *, uint32_t, uint16_t);
 void scsi_read_write_10(struct scsi_rw_10 *, int, uint8_t, uint32_t, uint16_t);
 void scsi_read_write_16(struct scsi_rw_16 *, int, uint8_t, uint64_t, uint32_t);

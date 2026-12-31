@@ -79,6 +79,16 @@ scsi_read_capacity_16(struct scsi_read_capacity_16 *scsi_cmd, uint32_t rcap_buf_
 }
 
 void
+scsi_report_luns(struct scsi_report_luns *scsi_cmd, uint8_t select_report,
+    uint32_t alloc_len)
+{
+	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
+	scsi_cmd->opcode = REPORT_LUNS;
+	scsi_cmd->select_report = select_report;
+	scsi_ulto4b(alloc_len, scsi_cmd->length);
+}
+
+void
 scsi_synchronize_cache(struct scsi_sync_cache *scsi_cmd, uint32_t begin_lba,
     uint16_t lb_count)
 {
