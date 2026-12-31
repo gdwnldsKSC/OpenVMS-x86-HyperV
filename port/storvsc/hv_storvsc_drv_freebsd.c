@@ -664,12 +664,13 @@ hv_storvsc_inquiry(struct storvsc_softc *sc, struct storvsc_lun *dev,
 
 	/* A new probe may reuse the record for a different LUN or medium. */
 	dev->type = dev->removable = 0;
+	memset(&dev->id, 0, sizeof(dev->id));
 	dev->vendor[0] = dev->product[0] = dev->revision[0] = 0;
 	dev->blocks = dev->block_size = 0;
 	if (io->length < SHORT_INQUIRY_LENGTH)
 		return (EINVAL);
 	inq_len = io->length < 96 ? io->length : 96;
-	scsi_inquiry(&cmd, inq_len);
+	scsi_inquiry(&cmd, inq_len, 0, 0);
 	ret = storvsc_command(sc, dev, io, READ_TYPE, &cmd, sizeof(cmd), inq_len);
 	if (ret != 0)
 		return (ret);
@@ -688,6 +689,141 @@ hv_storvsc_inquiry(struct storvsc_softc *sc, struct storvsc_lun *dev,
 	storvsc_inquiry_string(dev->vendor, resp_buf + 8, 8);
 	storvsc_inquiry_string(dev->product, resp_buf + 16, 16);
 	storvsc_inquiry_string(dev->revision, resp_buf + 32, 4);
+	return (0);
+}
+
+/* Ignore path and target designators. A binary T10 vendor designator
+ * can contain a GUID after the eight-byte vendor field. Keep it opaque. */
+static unsigned
+storvsc_id_rank(const uint8_t *desc)
+{
+	const uint8_t *value = desc + 4;
+	unsigned code = desc[0] & SVPD_ID_CODESET_MASK;
+	unsigned length = desc[3], i, naa;
+
+	if ((desc[1] & SVPD_ID_ASSOC_MASK) != SVPD_ID_ASSOC_LUN || !length)
+		return (0);
+	switch (desc[1] & SVPD_ID_TYPE_MASK) {
+	case SVPD_ID_TYPE_NAA:
+		if (code != SVPD_ID_CODESET_BINARY)
+			return (0);
+		naa = value[0] >> 4;
+		if (length == 16 && naa == SVPD_ID_NAA_IEEE_REG_EXT)
+			return (5);
+		if (length == 8 && (naa == SVPD_ID_NAA_IEEE_EXT ||
+		    naa == SVPD_ID_NAA_LOCAL_REG || naa == SVPD_ID_NAA_IEEE_REG))
+			return (4);
+		break;
+	case SVPD_ID_TYPE_EUI64:
+		if (code != SVPD_ID_CODESET_BINARY ||
+		    (length != 8 && length != 12 && length != 16))
+			break;
+		for (i = 0; i < length; i++)
+			if (value[i] != value[0] || (value[i] != 0 && value[i] != 0xff))
+				return (3);
+		break;
+	case SVPD_ID_TYPE_SCSI_NAME:
+		if (code != SVPD_ID_CODESET_UTF8)
+			break;
+		for (i = 0; i < length; i++)
+			if (value[i] > ' ')
+				return (2);
+		break;
+	case SVPD_ID_TYPE_T10:
+		if (code != SVPD_ID_CODESET_ASCII && code != SVPD_ID_CODESET_BINARY)
+			break;
+		for (i = 8; i < length; i++)
+			if (value[i] != 0 && value[i] != ' ')
+				return (1);
+		break;
+	}
+	return (0);
+}
+
+/* Bounds-check the entire descriptor list before publishing the winner.
+ * Bytewise tie-breaking keeps the choice independent of descriptor order. */
+static int
+storvsc_device_id(const uint8_t *p, unsigned left, struct storvsc_id *id)
+{
+	const uint8_t *best = NULL;
+	unsigned length, rank, highest = 0, common;
+	int cmp;
+
+	while (left) {
+		if (left < 4 || p[3] > left - 4)
+			return (EIO);
+		length = p[3];
+		rank = storvsc_id_rank(p);
+		if (rank && rank == highest) {
+			common = length < best[3] ? length : best[3];
+			cmp = memcmp(p + 4, best + 4, common);
+			if (cmp < 0 || (!cmp && length < best[3]))
+				best = p;
+		} else if (rank > highest) {
+			highest = rank;
+			best = p;
+		}
+		p += 4 + length;
+		left -= 4 + length;
+	}
+	if (best == NULL)
+		return (EOPNOTSUPP);
+	id->type = best[1] & SVPD_ID_TYPE_MASK;
+	id->length = best[3];
+	memcpy(id->value, best + 4, id->length);
+	return (0);
+}
+
+int
+hv_storvsc_vpd(struct storvsc_softc *sc, const struct storvsc_lun *dev,
+    struct storvsc_io *io, uint8_t page, struct storvsc_id *id)
+{
+	struct scsi_inquiry cmd;
+	const uint8_t *data;
+	uint32_t length, i;
+	int ret;
+
+	if (id != NULL)
+		memset(id, 0, sizeof(*id));
+	if (io == NULL)
+		return (EINVAL);
+	memset(&io->result, 0, sizeof(io->result));
+	if (dev == NULL || id == NULL ||
+	    (page != SVPD_DEVICE_ID && page != SVPD_UNIT_SERIAL_NUMBER))
+		return (EINVAL);
+	scsi_inquiry(&cmd, STORVSC_VPD_BYTES, 1, page);
+	ret = storvsc_command(sc, dev, io, READ_TYPE, &cmd, sizeof(cmd), STORVSC_VPD_BYTES);
+	/* An underrun is normal when the complete page is shorter than the
+	 * allocation. Never parse stale DMA bytes beyond the returned count. */
+	if (ret && (ret != EIO || io->result.srb_status != SRB_STATUS_DATA_OVERRUN ||
+	    io->result.scsi_status != SCSI_STATUS_OK || !io->result.residual))
+		return (ret);
+	data = io->data;
+	if (io->result.transferred < 4 || data[0] != dev->type || data[1] != page)
+		return (EIO);
+	length = (data[2] << 8) | data[3];
+	if (length > io->result.transferred - 4)
+		return (EIO);
+	data += 4;
+	if (page == SVPD_DEVICE_ID)
+		return (storvsc_device_id(data, length, id));
+
+	if (length > sizeof(id->value))
+		return (EIO);
+	while (length && data[length - 1] == ' ')
+		length--;
+	while (length && *data == ' ') {
+		data++;
+		length--;
+	}
+	if (!length)
+		return (EOPNOTSUPP);
+	for (i = 0; i < length; i++)
+		if (data[i] < ' ' || data[i] > 0x7e)
+			return (EIO);
+	id->type = SVPD_UNIT_SERIAL_NUMBER;
+	id->length = length;
+	memcpy(id->value, data, length);
 	return (0);
 }
 

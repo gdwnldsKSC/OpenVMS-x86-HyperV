@@ -5,6 +5,7 @@
 /* Boot-time discovery and notification-driven rescans. The executive creates and links the unit slots.
  * Never acquire the I/O database mutex or edit its lists at fork IPL. */
 #include "vms_disk.h"
+#include "scsi_all.h"
 #include <dcdef.h>
 #include <devdef.h>
 #include <ssdef.h>
@@ -277,6 +278,44 @@ hv_disk_error(struct hv_disks *set, struct hv_unit *unit,
 	return (completion_error(set, unit, result, error));
 }
 
+static bool
+unsupported_command(const struct storvsc_result *r)
+{
+	return (sense_is(r, 5, 0x20, 0) || sense_is(r, 5, 0x24, 0) ||
+	    (!r->scsi_status && SRB_STATUS(r->srb_status) == SRB_STATUS_INVALID_REQUEST));
+}
+
+/* Use the existing probe or bounce mapping. Only a conclusive rejection
+ * or a valid page with no usable ID permits a weaker identification. */
+static int
+read_id(struct storvsc_softc *stor, struct storvsc_lun *dev,
+    const struct hyperv_dma *dma, uint8_t page)
+{
+	struct storvsc_io io = { 0 };
+	int error;
+
+	error = hyperv_dma_io(dma, 0, STORVSC_VPD_BYTES, &io);
+	if (error)
+		return (error);
+	memset(io.data, 0, io.length);
+	error = hv_storvsc_vpd(stor, dev, &io, page, &dev->id);
+	error = resolve_sense(stor, dev, dma, &io.result, error);
+	if (stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
+		return (error ? error : EIO);
+	if (error == EIO && sense_is(&io.result, 5, 0x25, 0))
+		return (ENXIO);
+	if (error == EIO && unsupported_command(&io.result))
+		return (EOPNOTSUPP);
+	return (error);
+}
+
+static bool
+same_id(const struct storvsc_id *a, const struct storvsc_id *b)
+{
+	return (a->type == b->type && a->length == b->length &&
+	    !memcmp(a->value, b->value, a->length));
+}
+
 /* Revalidate into a private copy of the geometry. Allow one restart
  * after UNIT ATTENTION only during discovery or an explicit PACKACK
  * of an invalid volume. Never absorb a change on a valid volume. */
@@ -301,10 +340,7 @@ read_media(struct storvsc_softc *stor, struct storvsc_lun *dev,
 		error = resolve_sense(stor, dev, dma, &io->result, error);
 		if (error != EIO || stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
 			return (error);
-		if (sense_is(&io->result, 5, 0x20, 0) ||
-		    sense_is(&io->result, 5, 0x24, 0) ||
-		    (!io->result.scsi_status &&
-		    SRB_STATUS(io->result.srb_status) == SRB_STATUS_INVALID_REQUEST))
+		if (unsupported_command(&io->result))
 			return (EOPNOTSUPP);
 		if (!retry || !attention(&io->result))
 			return (error);
@@ -348,6 +384,23 @@ hv_disk_packack(struct hv_disks *set, struct hv_unit *unit)
 		invalidate(unit);
 		return (SS$_MEDOFL);
 	}
+	/* A host can replace a disk between enumeration and PACKACK.
+	 * Recheck the original source and let only a full scan rebind it. */
+	if (unit->lun->id.length) {
+		error = read_id(set->storage, &dev, &set->data,
+		    unit->lun->id.type == SVPD_UNIT_SERIAL_NUMBER ?
+		    SVPD_UNIT_SERIAL_NUMBER : SVPD_DEVICE_ID);
+		if (error == EISCONN ||
+		    set->storage->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION) {
+			hv_disk_shutdown(set);
+			return (error == ETIMEDOUT ? SS$_TIMEOUT : SS$_DRVERR);
+		}
+		if (error || !same_id(&unit->lun->id, &dev.id)) {
+			invalidate(unit);
+			set->storage->hs_rescan = 1;
+			return (error == ETIMEDOUT ? SS$_TIMEOUT : SS$_MEDOFL);
+		}
+	}
 	if (!valid) {
 		unit->lun->blocks = dev.blocks;
 		unit->lun->block_size = dev.block_size;
@@ -382,6 +435,19 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 		set->unsupported++;
 		return (0);
 	}
+	error = read_id(stor, &dev, dma, SVPD_DEVICE_ID);
+	if (error == EOPNOTSUPP && stor->vmstor_proto_version != VMSTOR_INVALID_PROTOCOL_VERSION)
+		error = read_id(stor, &dev, dma, SVPD_UNIT_SERIAL_NUMBER);
+	if (error == EISCONN || stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
+		return (error ? error : EIO);
+	if (error == ENXIO)
+		return (0);
+	if (error && error != EOPNOTSUPP) {
+		/* Bad or incomplete VPD is not proof of removal. Isolate this
+		 * address on both boot and rescan, preserving any prior ID. */
+		slot->uncertain = true;
+		return (0);
+	}
 	/* Do not consume UNIT ATTENTION on behalf of a bound volume. */
 	error = read_media(stor, &dev, dma, io, !slot->present);
 	if (stor->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION)
@@ -407,7 +473,8 @@ probe_one(struct hv_disks *set, struct storvsc_softc *stor, struct storvsc_io *i
 static bool
 same_drive(const struct storvsc_lun *a, const struct storvsc_lun *b)
 {
-	return (a->type == b->type && a->removable == b->removable &&
+	return (same_id(&a->id, &b->id) && a->type == b->type &&
+	    a->removable == b->removable &&
 	    !memcmp(a->vendor, b->vendor, sizeof(a->vendor)) &&
 	    !memcmp(a->product, b->product, sizeof(a->product)) &&
 	    !memcmp(a->revision, b->revision, sizeof(a->revision)));

@@ -47,6 +47,15 @@ int hv_storvsc_connect_vsp(struct storvsc_softc *, const struct vmbus_chan_br *)
  * the receive ring before yielding, even if notifications coalesced. */
 int hv_storvsc_poll(struct storvsc_softc *);
 
+/* A logical-unit designator from page 83, or a page 80 serial. Type
+ * is the designator type or 0x80. Compare all length bytes, including
+ * embedded zeroes in binary IDs. Zero length means no persistent ID. */
+#define STORVSC_VPD_BYTES 512U
+struct storvsc_id {
+	uint8_t type, length;
+	uint8_t value[255];
+};
+
 /* The caller supplies the SCSI address. INQUIRY fills the identification
  * fields and READ CAPACITY fills the geometry. Zero before first use. */
 struct storvsc_lun {
@@ -55,6 +64,7 @@ struct storvsc_lun {
 	char vendor[9], product[17], revision[5];
 	uint32_t block_size;
 	uint64_t blocks;
+	struct storvsc_id id;
 };
 
 struct storvsc_result {
@@ -86,6 +96,10 @@ int hv_storvsc_request_sense(struct storvsc_softc *, const struct storvsc_lun *,
     struct storvsc_io *);
 int hv_storvsc_inquiry(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
+/* Query one page. EOPNOTSUPP means no usable identifier in a valid
+ * response. Command failures retain status and sense in io->result. */
+int hv_storvsc_vpd(struct storvsc_softc *, const struct storvsc_lun *,
+    struct storvsc_io *, uint8_t, struct storvsc_id *);
 int hv_storvsc_read_capacity(struct storvsc_softc *, struct storvsc_lun *,
     struct storvsc_io *);
 /* A last LBA of UINT32_MAX from READ CAPACITY(10) returns EOPNOTSUPP.

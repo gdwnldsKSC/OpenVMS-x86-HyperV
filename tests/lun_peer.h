@@ -7,14 +7,22 @@
 #include "storage_peer.h"
 
 enum lun_phase {
-	LUN_INQUIRY, LUN_READY, LUN_SENSE, LUN_RETRY, LUN_CAPACITY, LUN_CAPACITY16
+	LUN_INQUIRY, LUN_DEVICE_ID, LUN_SERIAL, LUN_READY, LUN_SENSE, LUN_RETRY,
+	LUN_CAPACITY, LUN_CAPACITY16
 };
+
+struct lun_identity {
+	uint8_t naa, serial, port;
+	bool truncated;
+};
+
+static const struct lun_identity first_drive = { 1, 'A', 1 };
 
 /* One mapped frame shared by all probes on the serialized primary. */
 struct lun_peer {
 	uint64_t pfn;
 	uint64_t page[4096 / 8];
-	unsigned inquiries, ready, senses, capacities, wide;
+	unsigned inquiries, vpd, ready, senses, capacities, wide;
 	enum lun_phase next;
 	bool fail_io;
 };
@@ -31,6 +39,43 @@ lun_sense(uint8_t *reply, uint8_t key, uint8_t asc)
 	reply[56] = asc;
 }
 
+/* Boot and runtime inventory must describe the same disk until the
+ * test replaces it. The two designators can appear in either order. */
+static unsigned
+lun_vpd(const struct lun_identity *id, unsigned index, uint8_t page,
+    uint8_t *data, uint8_t *reply)
+{
+	static const uint8_t naa[] = { 1, 3, 0, 8, 0x50, 0x12, 0x34, 0x56, 0, 0, 0, 0 };
+	uint8_t *drive, *port;
+
+	CHECK(page == 0x83 || page == 0x80);
+	if (!id || !(page == 0x83 ? id->naa : id->serial)) {
+		if (index & 1)
+			lun_sense(reply, 5, 0x24);	/* invalid field in CDB */
+		else
+			reply[30] = 6;			/* SRB_STATUS_INVALID_REQUEST */
+		return (0);
+	}
+	data[0] = data[2] = 0;
+	data[1] = page;
+	if (page == 0x80) {
+		data[3] = 8;
+		memcpy(data + 4, "DRIVE-  ", 8);
+		data[10] = id->serial;
+		return (12);
+	}
+	data[3] = 24;
+	drive = data + (id->port & 1 ? 16 : 4);
+	port = data + (id->port & 1 ? 4 : 16);
+	memcpy(drive, naa, sizeof(naa));
+	drive[11] = id->naa;
+	memcpy(port, naa, sizeof(naa));
+	port[1] = 0x13;				/* target port, not the LUN */
+	port[10] = 1;
+	port[11] = id->port;
+	return (id->truncated ? 27 : 28);
+}
+
 static int
 lun_step(struct storage_peer *storage, struct lun_peer *peer)
 {
@@ -40,6 +85,8 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		uint8_t cdb[20];
 	} probes[] = {
 		{ 36, 6, { 0x12, 0, 0, 0, 36, 0 } },
+		{ 512, 6, { 0x12, 1, 0x83, 2, 0, 0 } },
+		{ 512, 6, { 0x12, 1, 0x80, 2, 0, 0 } },
 		{ 0, 6, { 0 } },
 		{ 18, 6, { 3, 0, 0, 0, 18, 0 } },
 		{ 0, 6, { 0 } },
@@ -138,7 +185,12 @@ lun_step(struct storage_peer *storage, struct lun_peer *peer)
 		    type == 1 ? "Virtual Tape    " : "Virtual Disk    ", 16);
 		memcpy(data + 32, "1.0 ", 4);
 		if (type == 0 || type == 5)
-			peer->next = LUN_READY;
+			peer->next = LUN_DEVICE_ID;
+	} else if (phase == LUN_DEVICE_ID || phase == LUN_SERIAL) {
+		peer->vpd++;
+		actual = lun_vpd(index == 0 ? &first_drive : NULL, index,
+		    probes[phase].cdb[2], data, reply);
+		peer->next = phase == LUN_DEVICE_ID && !actual ? LUN_SERIAL : LUN_READY;
 	} else if (phase == LUN_READY || phase == LUN_RETRY) {
 		peer->ready++;
 		if (index == 17)

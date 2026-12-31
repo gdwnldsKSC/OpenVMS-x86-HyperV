@@ -9,7 +9,8 @@
 #include "disk_test.h"
 
 enum disk_command {
-	PEER_RW, PEER_FLUSH, PEER_TUR, PEER_SENSE, PEER_RC10, PEER_RC16, PEER_INQUIRY
+	PEER_RW, PEER_FLUSH, PEER_TUR, PEER_SENSE, PEER_RC10, PEER_RC16, PEER_INQUIRY,
+	PEER_DEVICE_ID, PEER_SERIAL
 };
 
 struct disk_request {
@@ -26,6 +27,7 @@ enum { DISK_FRAMES = 33 };
 struct disk_peer {
 	/* Include sense retrieval, readiness and capacity probes. */
 	struct disk_request request[12];
+	struct lun_identity identity[2];
 	unsigned count, calls, notify;
 	uint64_t first;
 	uint32_t bytes;
@@ -50,6 +52,8 @@ disk_map(struct disk_peer *peer, struct hyperv_dma *dma)
 	unsigned i;
 
 	CHECK(!peer->mapped && !dma->vaddr);
+	peer->identity[0] = first_drive;
+	peer->identity[1].serial = 'B';	/* only the unit serial is available */
 	for (i = 0; i < DISK_FRAMES; i++)
 		peer->frames[i] = disk_pfn(i);
 	dma->vaddr = peer->data;
@@ -183,7 +187,9 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 		{ 6, 18, { 3, 0, 0, 0, 18 } },
 		{ 10, 8, { 0x25 } },
 		{ 16, 32, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } },
-		{ 6, 36, { 0x12, 0, 0, 0, 36 } }
+		{ 6, 36, { 0x12, 0, 0, 0, 36 } },
+		{ 6, 512, { 0x12, 1, 0x83, 2, 0, 0 } },
+		{ 6, 512, { 0x12, 1, 0x80, 2, 0, 0 } }
 	};
 	const struct disk_request *req;
 	uint8_t packet[32 + 8 * DISK_FRAMES + 64], reply[80] = { 0 };
@@ -326,6 +332,11 @@ disk_step(struct storage_peer *storage, struct disk_peer *peer, struct peer *con
 			data[3] = 2;
 			data[4] = 31;
 			memcpy(data + 8, "Msft    Virtual Disk    1.0 ", 28);
+		} else if (req->command == PEER_DEVICE_ID || req->command == PEER_SERIAL) {
+			unsigned index = req->target * 64 + req->lun;
+
+			bytes = lun_vpd(index < 2 ? &peer->identity[index] : NULL,
+			    index, cdb[2], data, reply);
 		} else if (req->command == PEER_RC10 || req->command == PEER_RC16)
 			disk_capacity_reply(req, data, bytes);
 		else if (req->command == PEER_SENSE)

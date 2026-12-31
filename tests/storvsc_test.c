@@ -23,6 +23,8 @@ struct scsi_peer {
 	uint64_t pages[FRAMES];
 	const uint8_t *cdb;
 	unsigned lun, length;
+	const uint8_t *vpd;
+	unsigned vpd_bytes;
 	enum io_reply reply;
 };
 
@@ -170,6 +172,12 @@ scsi_step(void *arg)
 		}
 		break;
 	case 0x12:
+		if (cdb[1] == 1) {
+			CHECK(actual == 512 && disk->vpd && disk->vpd_bytes <= actual);
+			actual = disk->vpd_bytes;
+			memcpy(data, disk->vpd, actual);
+			break;
+		}
 		CHECK(actual == cdb[4] && actual >= 36);
 		data[0] = disk->lun ? 5 : 0;
 		data[1] = disk->lun ? 0x80 : 0;
@@ -326,6 +334,146 @@ exercise_notices(struct storvsc_softc *sc, struct scsi_peer *disk,
 	CHECK(result.srb_status == 1 && sc->hs_rescan == 1 && sc->hs_xactid == id + 2);
 	CHECK(vmbus_txbr_empty(&host->tx) && vmbus_rxbr_empty(&host->rx));
 	sc->hs_rescan = 0;
+}
+
+static void
+exercise_vpd(struct storvsc_softc *sc, struct scsi_peer *disk,
+    const struct storvsc_lun *dev, struct storvsc_io *io)
+{
+	static const uint8_t serial[6] = { 0x12, 1, 0x80, 2, 0, 0 };
+	static const uint8_t device[6] = { 0x12, 1, 0x83, 2, 0, 0 };
+	/* Binary vendor ID plus GUID followed by a 16-byte NAA. */
+	static const uint8_t virtual_disk[] = {
+		1, 1, 0, 24, 'M', 's', 'f', 't', ' ', ' ', ' ', ' ',
+		1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 42,
+		1, 3, 0, 16, 0x60, 0x02, 0x24, 0x80, 1, 2, 3, 4,
+		0, 0, 0, 0, 0, 0, 0, 42
+	};
+	/* Start with two non-LU associations. Append stronger LU identifiers
+	 * one at a time, then a larger NAA which must lose the lexical tie. */
+	static const struct {
+		uint8_t code, kind, length, value[24];
+	} tags[] = {
+		{ 1, 0x13, 8, { 0x50, 1, 2, 3, 0, 0, 0, 1 } },
+		{ 1, 0x23, 8, { 0x50, 1, 2, 3, 0, 0, 0, 2 } },
+		{ 2, 1, 12, "VENDOR  4242" },
+		{ 3, 8, 20, "naa.5001020300000042" },
+		{ 1, 2, 8, { 0, 1, 2, 3, 4, 5, 6, 7 } },
+		{ 1, 3, 8, { 0x50, 1, 2, 3, 0, 0, 0, 0x42 } },
+		{ 1, 3, 8, { 0x50, 1, 2, 3, 0, 0, 0, 0x43 } }
+	};
+	uint8_t data[512] = { 0 };
+	struct storvsc_id id;
+	uint64_t start = sc->hs_xactid;
+	unsigned i, best, used;
+
+	disk->cdb = serial;
+	disk->length = 512;
+	disk->vpd = data;
+	disk->reply = GOOD_IO;
+	CHECK(hv_storvsc_vpd(sc, NULL, io, 0x80, &id) == EINVAL);
+	CHECK(hv_storvsc_vpd(sc, dev, NULL, 0x80, &id) == EINVAL);
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x80, NULL) == EINVAL);
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x81, &id) == EINVAL);
+	io->length = 511;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x80, &id) == EINVAL);
+	io->length = MAX_IO;
+	io->page_count = 1;	/* only three mapped bytes before the next PFN */
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x80, &id) == EINVAL);
+	io->page_count = FRAMES;
+	CHECK(sc->hs_xactid == start && vmbus_rxbr_empty(&disk->host->rx));
+
+	data[0] = dev->type;
+	data[1] = 0x80;
+	data[3] = 9;
+	memcpy(data + 4, "  SN 42  ", 9);
+	disk->vpd_bytes = 13;
+	disk->reply = SHORT_DESC;	/* SRB underrun with a complete page */
+	memset(io->data - 1, 0xa5, 514);
+	CHECK(!hv_storvsc_vpd(sc, dev, io, 0x80, &id));
+	CHECK(io->result.srb_status == 0x12 && io->result.transferred == 13 &&
+	    io->result.residual == 499);
+	CHECK(id.type == 0x80 && id.length == 5 && !memcmp(id.value, "SN 42", 5));
+	CHECK(io->data[-1] == 0xa5 && io->data[512] == 0xa5);
+	disk->vpd_bytes--;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x80, &id) == EIO && !id.length);
+	disk->reply = GOOD_IO;
+	disk->vpd_bytes = 3;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x80, &id) == EIO && !id.length);
+	disk->vpd_bytes = 259;
+	data[3] = 255;
+	memset(data + 4, 'X', 255);
+	CHECK(!hv_storvsc_vpd(sc, dev, io, 0x80, &id));
+	CHECK(id.length == 255 && !memcmp(id.value, data + 4, 255));
+	memset(data + 4, ' ', 255);
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x80, &id) == EOPNOTSUPP && !id.length);
+
+	disk->cdb = device;
+	disk->vpd_bytes = 4;
+	data[3] = 0;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO);	/* wrong page */
+	data[1] = 0x83;
+	data[0] ^= 5;	/* disk versus DVD */
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO);
+	data[0] = 0x20 | dev->type;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO);
+	data[0] = dev->type;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EOPNOTSUPP && !id.length);
+	data[3] = 12;
+	data[4] = 1;
+	data[5] = 2;
+	data[6] = 0;
+	data[7] = 8;
+	memset(data + 8, 0, 8);	/* all-zero EUI */
+	disk->vpd_bytes = 16;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EOPNOTSUPP && !id.length);
+	used = 4;
+	for (i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+		data[used++] = tags[i].code;
+		data[used++] = tags[i].kind;
+		data[used++] = 0;
+		data[used++] = tags[i].length;
+		memcpy(data + used, tags[i].value, tags[i].length);
+		used += tags[i].length;
+		disk->vpd_bytes = used;
+		data[3] = used - 4;
+		if (i < 2) {
+			CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EOPNOTSUPP && !id.length);
+			continue;
+		}
+		best = i < 6 ? i : 5;
+		CHECK(!hv_storvsc_vpd(sc, dev, io, 0x83, &id));
+		CHECK(id.type == tags[best].kind && id.length == tags[best].length);
+		CHECK(!memcmp(id.value, tags[best].value, id.length));
+	}
+	data[used - 13] = 0x43;
+	data[used - 1] = 0x42;
+	CHECK(!hv_storvsc_vpd(sc, dev, io, 0x83, &id));
+	CHECK(id.type == 3 && id.length == 8 && !memcmp(id.value, tags[5].value, 8));
+
+	/* Even a good first identifier cannot excuse a broken page tail. */
+	data[2] = 1;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO && !id.length);
+	data[2] = 0;
+	data[used - 9] = 9;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO && !id.length);
+	data[3] -= 9;	/* three bytes left in the last descriptor header */
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO && !id.length);
+
+	memcpy(data + 4, virtual_disk, sizeof(virtual_disk));
+	data[3] = 28;
+	disk->vpd_bytes = 32;
+	CHECK(!hv_storvsc_vpd(sc, dev, io, 0x83, &id));
+	CHECK(id.type == 1 && id.length == 24 && !memcmp(id.value, virtual_disk + 4, 24));
+	data[3] = sizeof(virtual_disk);
+	disk->vpd_bytes = 4 + sizeof(virtual_disk);
+	CHECK(!hv_storvsc_vpd(sc, dev, io, 0x83, &id));
+	CHECK(id.type == 3 && id.length == 16 && !memcmp(id.value, virtual_disk + 32, 16));
+	disk->reply = SENSE;
+	CHECK(hv_storvsc_vpd(sc, dev, io, 0x83, &id) == EIO && !id.length);
+	CHECK(io->result.scsi_status == 2 && io->result.sense[12] == 0x3a);
+	disk->reply = GOOD_IO;
+	disk->vpd = NULL;
 }
 
 static void
@@ -672,6 +820,7 @@ exercise_scsi(struct storvsc_softc *sc, struct storage_peer *host,
 		CHECK(strcmp(dev.product, disk.lun ? "Virtual DVD-ROM" : "Virtual Disk") == 0);
 		CHECK(io.result.transferred == 36 && io.result.residual == 60);
 		CHECK(hv_storvsc_read_10(sc, &dev, &io, 0, 1) == EINVAL);
+		exercise_vpd(sc, &disk, &dev, &io);
 		exercise_ready(sc, &disk, &dev, &io);
 
 		disk.cdb = capacity;
@@ -964,6 +1113,7 @@ main(void)
 	exercise(&sc, 0x0200, 5, TEST_SCSI, 0, 8);
 	puts("PASS  VSTOR 6.2, 6.0, 5.1, 4.2 and 2.0 with channel properties");
 	puts("PASS  INQUIRY, READ CAPACITY(10) and READ(10) on disk and DVD");
+	puts("PASS  VPD serial numbers, LU designator ranking, short replies and malformed pages");
 	puts("PASS  TEST UNIT READY, autosense, explicit REQUEST SENSE and short replies on disk and DVD");
 	puts("PASS  33-frame reads, transfer limits, sense and failed completions");
 	puts("PASS  WRITE(10) data-out, 33-frame payload, limits, write protection and short completion");

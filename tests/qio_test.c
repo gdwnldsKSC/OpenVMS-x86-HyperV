@@ -281,6 +281,22 @@ hot_read(struct hv_unit *dev, bool ack)
 	read_ok(dev, IO$_READLBLK, 512, 0, 0, 0, 1, 1);
 }
 
+/* The drive changed without sending a notification. The confirmation
+ * must fail even with the same capacity and an already valid volume. */
+void
+hot_different(struct hv_unit *dev)
+{
+	const struct storvsc_lun *lun = dev->lun;
+
+	CHECK(((UCB *)dev)->ucb$v_valid);
+	prepare(dev, IO$_PACKACK, 0, 0);
+	disk_expect_tur(lun->target_id, lun->lun, DISK_OK);
+	disk_expect_capacity(lun->target_id, lun->lun, lun->blocks, lun->block_size, DISK_OK);
+	issue();
+	service();
+	verify(SS$_MEDOFL, 0, 0, 2);
+}
+
 void
 hot_park(struct hv_unit *dev)
 {

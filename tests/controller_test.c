@@ -61,11 +61,14 @@ void test_sense_loss(struct hv_unit *);
 void child_test_start(struct vmbus_transport *, unsigned);
 void child_test_stop(struct vmbus_transport *);
 void child_test_stage(unsigned);
+void child_bad_page(void);
+void child_identity(unsigned, uint8_t, uint8_t, uint8_t);
 void child_inventory(unsigned);
 void child_scanned(void);
 void child_notify(unsigned);
 void child_during_io(unsigned);
 void hot_read(struct hv_unit *, bool);
+void hot_different(struct hv_unit *);
 void hot_hold(struct hv_unit *);
 void hot_stale(void);
 void hot_offline(struct hv_unit *);
@@ -267,6 +270,89 @@ run_scan(unsigned mask)
 	for (n = 0; n < HV_DISKS; n += HV_SCAN_BATCH)
 		run_fork();
 	child_scanned();
+}
+
+static void
+test_identity(VEC *vec)
+{
+	struct hv_unit *first = &slots[1], *second = &slots[2];
+	UCB *a = (UCB *)first, *b = (UCB *)second;
+	unsigned original = first->generation, other = second->generation;
+
+	/* Swap the descriptor order and change only the target port. */
+	child_identity(0, 1, 'A', 2);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && first->generation == original && a->ucb$v_valid);
+	hot_read(first, false);
+
+	/* No intervening removal, UNIT ATTENTION or geometry change.
+	 * Only the last byte of the LUN's NAA designator changes. */
+	hot_hold(first);
+	child_identity(0, 2, 'A', 2);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && first->generation != original && a->ucb$v_online && !a->ucb$v_valid);
+	CHECK(second->generation == other && b->ucb$v_valid);
+	hot_read(first, true);
+	hot_stale();
+	puts("PASS  stable identity across port changes, NAA replacement and stale write rejection");
+
+	/* The second disk rejects page 83. Its serial alone changes. */
+	original = first->generation;
+	hot_hold(second);
+	child_identity(1, 0, 'C', 0);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && second->generation != other && b->ucb$v_online && !b->ucb$v_valid);
+	CHECK(first->generation == original && a->ucb$v_valid);
+	hot_read(second, true);
+	hot_stale();
+	puts("PASS  serial-only replacement at the same address and unchanged neighboring disk");
+
+	a->ucb$l_devchar |= DEV$M_MNT;
+	child_identity(0, 3, 'A', 2);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && !a->ucb$v_online && !a->ucb$v_valid && !first->disk.ucb$q_maxblock_64);
+	hot_offline(first);
+	a->ucb$l_devchar &= ~DEV$M_MNT;
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_online && !a->ucb$v_valid);
+	hot_read(first, true);
+
+	/* No notification this time. PACKACK itself must trigger the scan. */
+	child_identity(0, 4, 'A', 2);
+	hot_different(first);
+	CHECK(pending && !a->ucb$v_valid);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_online && !a->ucb$v_valid && b->ucb$v_valid);
+	hot_read(first, true);
+	puts("PASS  PACKACK detects an unannounced NAA change and triggers rediscovery");
+
+	/* A truncated page is inconclusive. Do not use the serial to mask
+	 * it or overwrite the known designator. Recover on a clean scan. */
+	child_bad_page();
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_online && !a->ucb$v_valid && b->ucb$v_valid);
+	CHECK(!first->disk.ucb$q_maxblock_64 && first->lun->id.type == 3 &&
+	    first->lun->id.length == 8 && first->lun->id.value[7] == 4);
+	child_identity(0, 4, 'A', 2);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && a->ucb$v_online && !a->ucb$v_valid && b->ucb$v_valid);
+	hot_read(first, true);
+	puts("PASS  truncated VPD isolation, retained identity and recovery on rescan");
+
+	/* The same serial cannot establish continuity if a known NAA vanishes. */
+	original = first->generation;
+	child_identity(0, 0, 'A', 0);
+	notify_bus(vec, 11);
+	run_scan(3);
+	CHECK(!pending && !a->ucb$v_valid && first->generation != original && b->ucb$v_valid);
+	puts("PASS  mounted replacement protection and loss of a previously known device ID");
 }
 
 static void
@@ -527,6 +613,7 @@ main(void)
 	CHECK(requests == discover && starts == 4 && allocations == 4);
 	if (hotplug) {
 		test_hotplug(vec);
+		test_identity(vec);
 		return (EXIT_SUCCESS);
 	}
 	if (sense_loss) {

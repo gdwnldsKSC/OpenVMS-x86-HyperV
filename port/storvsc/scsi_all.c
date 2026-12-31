@@ -50,10 +50,15 @@ scsi_request_sense(struct scsi_request_sense *scsi_cmd, uint8_t dxfer_len)
 }
 
 void
-scsi_inquiry(struct scsi_inquiry *scsi_cmd, uint16_t inq_len)
+scsi_inquiry(struct scsi_inquiry *scsi_cmd, uint16_t inq_len, int evpd,
+    uint8_t page_code)
 {
 	memset(scsi_cmd, 0, sizeof(*scsi_cmd));
 	scsi_cmd->opcode = INQUIRY;
+	if (evpd) {
+		scsi_cmd->byte2 |= SI_EVPD;
+		scsi_cmd->page_code = page_code;
+	}
 	scsi_ulto2b(inq_len, scsi_cmd->length);
 }
 

@@ -38,7 +38,9 @@ static struct {
 static bool
 scan_complete(void)
 {
-	return (host.lun.inquiries == 128 && host.lun.ready == 16 && host.lun.senses == 2 &&
+	/* Fourteen eligible drives, one usable page 83 and thirteen fallbacks. */
+	return (host.lun.inquiries == 128 && host.lun.vpd == 27 &&
+	    host.lun.ready == 16 && host.lun.senses == 2 &&
 	    host.lun.capacities == 11 && host.lun.wide == 8 && host.lun.next == LUN_INQUIRY);
 }
 
@@ -198,6 +200,22 @@ child_during_io(unsigned op)
 }
 
 void
+child_identity(unsigned lun, uint8_t naa, uint8_t serial, uint8_t port)
+{
+	struct lun_identity id = { naa, serial, port };
+
+	CHECK(host.disk.mapped && !host.scan.armed && lun < 2);
+	host.disk.identity[lun] = id;
+}
+
+void
+child_bad_page(void)
+{
+	CHECK(host.disk.mapped && !host.scan.armed && host.disk.identity[0].naa);
+	host.disk.identity[0].truncated = true;
+}
+
+void
 child_inventory(unsigned mask)
 {
 	CHECK(host.disk.mapped && !host.probing && !host.scan.armed && mask <= 3);
@@ -239,6 +257,13 @@ inventory_step(void)
 	CHECK(host.disk.calls == 1);
 	host.disk.count = host.disk.calls = 0;
 	if (present && req->command == PEER_INQUIRY)
+		host.scan.phase = PEER_DEVICE_ID;
+	else if (req->command == PEER_DEVICE_ID && host.disk.identity[index].truncated) {
+		host.scan.index++;
+		host.scan.phase = PEER_INQUIRY;
+	} else if (req->command == PEER_DEVICE_ID && !host.disk.identity[index].naa)
+		host.scan.phase = PEER_SERIAL;
+	else if (req->command == PEER_DEVICE_ID || req->command == PEER_SERIAL)
 		host.scan.phase = PEER_TUR;
 	else if (req->command == PEER_TUR)
 		host.scan.phase = PEER_RC10;
@@ -453,6 +478,11 @@ disk_expect_capacity(unsigned target, unsigned lun, uint64_t blocks, unsigned se
 		req->sector = sector;
 	}
 	req->lba = blocks ? blocks - 1 : 0;
+	/* On these two 512-byte disks, successful PACKACK geometry checks
+	 * always require one more command to confirm the recorded identity. */
+	if (!target && lun < 2 && reply == DISK_OK)
+		next_command(target, lun, host.disk.identity[lun].naa ?
+		    PEER_DEVICE_ID : PEER_SERIAL, DISK_OK);
 }
 
 void
@@ -509,6 +539,10 @@ disk_expect_fua(unsigned target, unsigned lun, bool writing, uint64_t first,
 void
 disk_done(unsigned calls)
 {
+	/* Include the extra PACKACK probe in the peer's wire count. */
+	if (host.disk.count && (host.disk.request[host.disk.count - 1].command == PEER_DEVICE_ID ||
+	    host.disk.request[host.disk.count - 1].command == PEER_SERIAL))
+		calls++;
 	CHECK(host.disk.calls == calls && host.disk.count == calls && !host.control.reply);
 	CHECK(!host.disk.notify);
 	if (host.storage.calls) {

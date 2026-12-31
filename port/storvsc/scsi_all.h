@@ -43,10 +43,30 @@ struct scsi_inquiry
 {
 	uint8_t opcode;
 	uint8_t byte2;
+#define	SI_EVPD		0x01
 	uint8_t page_code;
 	uint8_t length[2];
 	uint8_t control;
 };
+
+/* FreeBSD sys/cam/scsi/scsi_all.h, Vital Product Data subset. */
+#define	SVPD_UNIT_SERIAL_NUMBER	0x80
+#define	SVPD_DEVICE_ID		0x83
+#define	SVPD_ID_CODESET_BINARY	0x01
+#define	SVPD_ID_CODESET_ASCII	0x02
+#define	SVPD_ID_CODESET_UTF8	0x03
+#define	SVPD_ID_CODESET_MASK	0x0f
+#define	SVPD_ID_ASSOC_LUN	0x00
+#define	SVPD_ID_ASSOC_MASK	0x30
+#define	SVPD_ID_TYPE_T10	0x01
+#define	SVPD_ID_TYPE_EUI64	0x02
+#define	SVPD_ID_TYPE_NAA	0x03
+#define	SVPD_ID_TYPE_SCSI_NAME	0x08
+#define	SVPD_ID_TYPE_MASK	0x0f
+#define	SVPD_ID_NAA_IEEE_EXT		0x02
+#define	SVPD_ID_NAA_LOCAL_REG		0x03
+#define	SVPD_ID_NAA_IEEE_REG		0x05
+#define	SVPD_ID_NAA_IEEE_REG_EXT	0x06
 
 struct scsi_sync_cache
 {
@@ -188,7 +208,7 @@ scsi_8btou64(const uint8_t *bytes)
 
 void scsi_test_unit_ready(struct scsi_test_unit_ready *);
 void scsi_request_sense(struct scsi_request_sense *, uint8_t);
-void scsi_inquiry(struct scsi_inquiry *, uint16_t);
+void scsi_inquiry(struct scsi_inquiry *, uint16_t, int, uint8_t);
 void scsi_read_capacity(struct scsi_read_capacity *);
 void scsi_read_capacity_16(struct scsi_read_capacity_16 *, uint32_t);
 void scsi_synchronize_cache(struct scsi_sync_cache *, uint32_t, uint16_t);
