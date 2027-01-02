@@ -5,7 +5,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
-#include "hyperv_x86.h"
+#include "hyperv_var.h"
 
 #ifndef VMBUS_USER_TEST
 #error Link with the test register operations only

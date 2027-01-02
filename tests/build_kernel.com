@@ -8,10 +8,10 @@ $ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + 
     "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ clang := $sys$system:clang
-$ clang -c -mno-red-zone -o [.tests.kernel]hv_x86.obj [.port.vmbus]hv_x86.c
+$ clang -c -mno-red-zone -o [.tests.kernel]hyperv_machdep.obj [.port.vmbus.amd64]hyperv_machdep.c
 $ cc 'options' /object=[.tests.kernel]vmbus_intr.obj [.port.vmbus]vmbus_intr.c
 $ cc 'options' /object=[.tests.kernel]vmbus_platform.obj [.port.vmbus]vmbus_platform.c
-$ cc 'options' /object=[.tests.kernel]hyperv_x86.obj [.port.vmbus]hyperv_x86.c
+$ cc 'options' /object=[.tests.kernel]hyperv_x86.obj [.port.vmbus.x86]hyperv_x86.c
 $ cc 'options' /object=[.tests.kernel]vms_hypercall.obj -
     [.port.vmbus]vms_hypercall.c+sys$library:sys$lib_c.tlb/library
 $! Bind the worker in process context before entering the kernel.
@@ -23,7 +23,7 @@ $ link/executable=[.tests.kernel]affinity_test.exe -
 $ cc 'options' /object=[.tests.kernel]vms_busdma.obj -
     [.port.vmbus]vms_busdma.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.kernel]hyperv_busdma.obj [.port.vmbus]hyperv_busdma.c
-$ cc 'options' /object=[.tests.kernel]hyperv_machdep.obj [.port.vmbus]hyperv_machdep.c
+$ cc 'options' /object=[.tests.kernel]vms_synic.obj [.port.vmbus]vms_synic.c
 $ cc 'options' /object=[.tests.kernel]vmbus_transport.obj [.port.vmbus]vmbus_transport.c
 $ cc 'options' /object=[.tests.kernel]vmbus_br.obj [.port.vmbus]vmbus_br.c
 $ cc 'options' /object=[.tests.kernel]vmbus.obj [.port.vmbus]vmbus.c
@@ -46,7 +46,7 @@ $ link/sysexe/full/map=[.tests.kernel]kernel_test.map -
     /executable=[.tests.kernel]kernel_test.exe -
     [.tests.kernel]kernel_test.obj,[.tests.kernel]vms_busdma.obj, -
     [.tests.kernel]hyperv_busdma.obj,[.tests.kernel]vmbus_transport.obj, -
-    [.tests.kernel]hyperv_machdep.obj,[.tests.kernel]hv_x86.obj, -
+    [.tests.kernel]vms_synic.obj,[.tests.kernel]hyperv_machdep.obj, -
     [.tests.kernel]vmbus.obj,[.tests.kernel]vmbus_br.obj,[.tests.kernel]vmbus_chan.obj, -
     [.tests.kernel]scsi_all.obj,[.tests.kernel]hv_storvsc_drv_freebsd.obj, -
     [.tests.kernel]vmbus_intr.obj,[.tests.kernel]vmbus_platform.obj, -

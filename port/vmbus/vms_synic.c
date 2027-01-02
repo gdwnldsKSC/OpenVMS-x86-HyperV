@@ -33,16 +33,8 @@
 #include "hyperv_machdep.h"
 #include "vmbus_intr.h"
 
-/* hv_x86.c in the kernel, synic_test.c in the user-mode test. */
-uint32_t HV_VMBUS_CPUID(uint32_t, uint32_t);
-uint64_t HV_VMBUS_RDMSR(uint32_t);
-void HV_VMBUS_WRMSR(uint32_t, uint64_t);
-uint64_t HV_VMBUS_CALL(uint64_t, uint64_t, uint64_t);
-void HV_VMBUS_PAUSE(void);
-
-#define RDMSR(msr)		HV_VMBUS_RDMSR(msr)
-#define WRMSR(msr, val)		HV_VMBUS_WRMSR(msr, val)
-#define HV_REG_ACCESS		0x64	/* SynIC, hypercall MSR and VP index */
+#define HV_REG_ACCESS		(CPUID_HV_MSR_SYNIC | CPUID_HV_MSR_HYPERCALL | \
+			    CPUID_HV_MSR_VP_INDEX)
 #define HV_CALL_ACCESS		0x30	/* PostMessages and SignalEvents */
 
 enum { SIMP, SIEFP, SINT, SCONTROL };
@@ -55,7 +47,7 @@ hyperv_identify(void)
 {
 	/* Hypervisor present, Microsoft Hv, Hv#1 and partition privileges. */
 	return ((HV_VMBUS_CPUID(1, 2) & 0x80000000U) != 0 &&
-	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 0) >= 0x40000005 &&
+	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 0) >= CPUID_LEAF_HV_LIMITS &&
 	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 1) == 0x7263694d &&
 	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 2) == 0x666f736f &&
 	    HV_VMBUS_CPUID(CPUID_LEAF_HV_MAXLEAF, 3) == 0x76482074 &&

@@ -24,12 +24,32 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* FreeBSD 14.3 vmbus/x86/hyperv_reg.h and vmbus/hyperv_common_reg.h. */
-#ifndef VMS_HYPERV_MACHDEP_H
-#define VMS_HYPERV_MACHDEP_H
+#ifndef _HYPERV_MACHDEP_H_
+#define _HYPERV_MACHDEP_H_
 
+#ifdef __VMS
 #include "vmbus_transport.h"
 
+/* OpenVMS Clang provides the register operations. Tests supply stand-ins. */
+uint32_t HV_VMBUS_CPUID(uint32_t, uint32_t);
+uint64_t HV_VMBUS_RDMSR(uint32_t);
+void HV_VMBUS_WRMSR(uint32_t, uint64_t);
+uint64_t HV_VMBUS_CALL(uint64_t, uint64_t, uint64_t);
+void HV_VMBUS_PAUSE(void);
+
+#define rdmsr(msr)		HV_VMBUS_RDMSR(msr)
+#define wrmsr(msr, val)		HV_VMBUS_WRMSR(msr, val)
+#else
+#include <sys/param.h>
+
+uint64_t hypercall_md(volatile void *hc_addr, uint64_t in_val,
+    uint64_t in_paddr, uint64_t out_paddr);
+#endif
+
+#define WRMSR(msr, val) wrmsr(msr, val)
+#define RDMSR(msr) rdmsr(msr)
+
+#ifdef __VMS
 /* Diagnostic polling is an extension to the pinned SINT definitions. */
 #define MSR_HV_SINT_POLLING		0x00040000ULL
 #ifdef HV_BOOT_CONTACT
@@ -55,8 +75,6 @@ int vmbus_synic_probe(struct vmbus_transport *, uint64_t, uint64_t);
 #ifdef HV_BOOT_CONTACT
 /* Diagnostic contact and unload on VP 0. Use SINT2 polling when offered,
  * otherwise keep SINT2 masked. Never enable interrupt delivery. */
-uint32_t HV_VMBUS_CPUID(uint32_t, uint32_t);
-uint64_t HV_VMBUS_RDMSR(uint32_t);
 int vmbus_masked_probe(struct vmbus_transport *, uint64_t, uint64_t);
 int vmbus_masked_setup(struct hyperv_synic *, struct vmbus_transport *,
     uint64_t, uint64_t);
@@ -73,4 +91,5 @@ int vmbus_synic_setup(struct hyperv_synic *, struct vmbus_transport *,
     unsigned vector, uint64_t entry_va, uint64_t entry_gpa);
 int vmbus_synic_teardown(struct hyperv_synic *);
 
-#endif /* VMS_HYPERV_MACHDEP_H */
+#endif /* __VMS */
+#endif /* !_HYPERV_MACHDEP_H_ */

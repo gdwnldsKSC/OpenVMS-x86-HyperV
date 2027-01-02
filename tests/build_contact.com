@@ -7,8 +7,8 @@ $ options = "/standard=relaxed/define=(VMBUS_USER_TEST,HV_BOOT_DIAG,HV_BOOT_CONT
     "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc],[.tests]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests.contact]contact_test.obj [.tests]contact_test.c
-$ cc 'options' /object=[.tests.contact]hyperv_machdep.obj [.port.vmbus]hyperv_machdep.c
-$ cc 'options' /object=[.tests.contact]hyperv_x86.obj [.port.vmbus]hyperv_x86.c
+$ cc 'options' /object=[.tests.contact]vms_synic.obj [.port.vmbus]vms_synic.c
+$ cc 'options' /object=[.tests.contact]hyperv_x86.obj [.port.vmbus.x86]hyperv_x86.c
 $ cc 'options' /object=[.tests.contact]vmbus_platform.obj [.port.vmbus]vmbus_platform.c
 $ cc 'options' /object=[.tests.contact]vmbus_transport.obj [.port.vmbus]vmbus_transport.c
 $ cc 'options' /object=[.tests.contact]vmbus_intr.obj [.port.vmbus]vmbus_intr.c
@@ -22,7 +22,7 @@ $ cc 'options' /object=[.tests.contact]scsi_all.obj [.port.storvsc]scsi_all.c
 $ cc 'options' /object=[.tests.contact]hv_storvsc_drv_freebsd.obj -
     [.port.storvsc]hv_storvsc_drv_freebsd.c
 $ link/executable=[.tests.contact]contact_test.exe -
-    [.tests.contact]contact_test.obj,[.tests.contact]hyperv_machdep.obj, -
+    [.tests.contact]contact_test.obj,[.tests.contact]vms_synic.obj, -
     [.tests.contact]hyperv_x86.obj,[.tests.contact]vmbus_platform.obj, -
     [.tests.contact]vmbus_transport.obj,[.tests.contact]vmbus_intr.obj, -
     [.tests.contact]vmbus_br.obj,[.tests.contact]vmbus.obj,[.tests.contact]vmbus_chan.obj, -

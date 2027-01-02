@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026, gdwnldsKSC
  *
- * Stand-ins for hv_x86.c. No privileged instructions or real interrupts.
+ * Stand-ins for amd64/hyperv_machdep.c. No privileged instructions or
+ * real interrupts.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,6 +229,10 @@ main(void)
 	CHECK(regs[0x92] == 0x200b1 && regs[0x80] == 0x11);
 	CHECK(t.hypercall(t.arg, 0x5c, INPUT_GPA) == 0);
 	CHECK(t.hypercall(t.arg, 0x5d, INPUT_GPA) == 0);
+	/* Refuse to call through an overlay replaced after setup. */
+	regs[1] = (ENTRY_GPA + 4096) | 1;
+	CHECK(t.hypercall(t.arg, 0x5c, INPUT_GPA) != 0 && calls == 2);
+	regs[1] = old[1];
 	CHECK(t.hypercall(t.arg, 0x5d, INPUT_GPA + 8) != 0);
 	CHECK(t.hypercall(t.arg, 0xff, INPUT_GPA) != 0);
 	t.eom(t.arg);

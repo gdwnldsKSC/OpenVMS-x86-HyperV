@@ -4,7 +4,7 @@
 #ifndef VMBUS_PLATFORM_H
 #define VMBUS_PLATFORM_H
 
-#include "hyperv_x86.h"
+#include "hyperv_var.h"
 #include "vmbus_intr.h"
 
 /* Keep this context and the transport resident until all teardown succeeds.

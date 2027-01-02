@@ -42,10 +42,10 @@ $ cc 'options' /object=[.tests.driver]vmbus_transport.obj -
     [.port.vmbus]vmbus_transport.c
 $ cc 'options' /object=[.tests.driver]hyperv_busdma.obj -
     [.port.vmbus]hyperv_busdma.c
-$ cc 'options' /object=[.tests.driver]hyperv_machdep.obj -
-    [.port.vmbus]hyperv_machdep.c
+$ cc 'options' /object=[.tests.driver]vms_synic.obj -
+    [.port.vmbus]vms_synic.c
 $ cc 'options' /object=[.tests.driver]hyperv_x86.obj -
-    [.port.vmbus]hyperv_x86.c
+    [.port.vmbus.x86]hyperv_x86.c
 $ cc 'options' /object=[.tests.driver]vmbus_platform.obj -
     [.port.vmbus]vmbus_platform.c
 $ cc 'options' /object=[.tests.driver]vms_children.obj -
@@ -55,7 +55,7 @@ $ cc 'options' /object=[.tests.driver]scsi_all.obj -
 $ cc 'options' /object=[.tests.driver]hv_storvsc_drv_freebsd.obj -
     [.port.storvsc]hv_storvsc_drv_freebsd.c
 $ clang := $sys$system:clang
-$ clang -c -mno-red-zone -o [.tests.driver]hv_x86.obj [.port.vmbus]hv_x86.c
+$ clang -c -mno-red-zone -o [.tests.driver]hyperv_machdep.obj [.port.vmbus.amd64]hyperv_machdep.c
 $! Direct 32-bit entries avoid P2 procedure trampolines in DEFAULT_CLUSTER.
 $ link/vms_exec/bpage=13/segment_attributes=(code=p0)/nodemand_zero/nosyslib/nouserlibrary -
     /shareable=[.tests.driver]sys$hvdriver.exe/map=[.tests.driver]sys$hvdriver.map/full/cross_reference -

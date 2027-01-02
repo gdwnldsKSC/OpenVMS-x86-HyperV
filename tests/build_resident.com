@@ -13,7 +13,7 @@ $ cc 'options' /object=[.tests.resident]vms_dispatch.obj -
 $ cc 'options' /object=[.tests.resident]vmbus_intr.obj [.port.vmbus]vmbus_intr.c
 $ cc 'options' /object=[.tests.resident]vmbus_br.obj [.port.vmbus]vmbus_br.c
 $ clang := $sys$system:clang
-$ clang -c -mno-red-zone -o [.tests.resident]hv_x86.obj [.port.vmbus]hv_x86.c
+$ clang -c -mno-red-zone -o [.tests.resident]hyperv_machdep.obj [.port.vmbus.amd64]hyperv_machdep.c
 $! Direct 32-bit entries avoid P2 procedure trampolines in DEFAULT_CLUSTER.
 $ link/vms_exec/bpage=13/segment_attributes=(code=p0)/nodemand_zero/nosyslib/nouserlibrary -
     /shareable=[.tests.resident]hvirq_check.exe/map=[.tests.resident]hvirq_check.map/full/cross_reference -

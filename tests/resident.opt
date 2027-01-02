@@ -6,7 +6,7 @@ CLUSTER=HVIRQ,,,-
  [.tests.resident]vms_dispatch.obj,-
  [.tests.resident]vmbus_intr.obj,-
  [.tests.resident]vmbus_br.obj,-
- [.tests.resident]hv_x86.obj,-
+ [.tests.resident]hyperv_machdep.obj,-
  SYS$LIBRARY:STARLET.OLB/INCLUDE=SYS$DOINIT
 SYS$LOADABLE_IMAGES:SYS$PLATFORM_SUPPORT.EXE/SHAREABLE/SELECTIVE_SEARCH
 SYS$LOADABLE_IMAGES:SYS$BASE_IMAGE.EXE/SHAREABLE/SELECTIVE_SEARCH

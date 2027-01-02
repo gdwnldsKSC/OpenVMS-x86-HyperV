@@ -18,10 +18,10 @@ CLUSTER=VMSDRIVER,,,-
  [.tests.driver]vmbus.obj,-
  [.tests.driver]vmbus_transport.obj,-
  [.tests.driver]hyperv_busdma.obj,-
- [.tests.driver]hyperv_machdep.obj,-
+ [.tests.driver]vms_synic.obj,-
  [.tests.driver]hyperv_x86.obj,-
  [.tests.driver]vmbus_platform.obj,-
- [.tests.driver]hv_x86.obj,-
+ [.tests.driver]hyperv_machdep.obj,-
  SYS$LIBRARY:VMS$VOLATILE_PRIVATE_INTERFACES.OLB/INCLUDE=(DRIVER_TABLES,DRIVER_TABLE_INIT,BUGCHECK_CODES),-
  SYS$LIBRARY:STARLET.OLB/INCLUDE=(SYS$DOINIT,SYS$DRIVER_INIT)
 SYS$LOADABLE_IMAGES:SYS$PLATFORM_SUPPORT.EXE/SHAREABLE/SELECTIVE_SEARCH
