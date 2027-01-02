@@ -29,7 +29,7 @@
 #define VMBUS_TRANSPORT_H
 
 #include "vmbus_chanvar.h"
-#include "hyperv_busdma.h"
+#include <hyperv_busdma.h>
 
 #define HYPERCALL_INSUFFICIENT_BUFFERS	0x0013
 

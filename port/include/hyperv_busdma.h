@@ -24,14 +24,20 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/* FreeBSD 14.3 hyperv_busdma.h. An OpenVMS IOBD supplies the segments. */
 #ifndef _HYPERV_BUSDMA_H_
 #define _HYPERV_BUSDMA_H_
 
+#ifdef __VMS
 #include "vmbus_reg.h"
+#else
+#include <sys/param.h>
+#include <sys/bus.h>
+#include <machine/bus.h>
+#endif
 
-/* One linear virtual range. paddr identifies its first byte only. */
 struct hyperv_dma {
+#ifdef __VMS
+	/* One linear virtual range. paddr identifies its first byte only. */
 	void		*vaddr;
 	bus_addr_t	paddr;
 	uint32_t	size;
@@ -41,8 +47,14 @@ struct hyperv_dma {
 	/* Original nonpaged allocation, retained until final release. */
 	void		*pool;
 	uint32_t	allocated;
+#else
+	bus_addr_t	hv_paddr;
+	bus_dma_tag_t	hv_dtag;
+	bus_dmamap_t	hv_dmap;
+#endif
 };
 
+#ifdef __VMS
 struct hyperv_segment {
 	bus_addr_t	ds_addr;
 	uint32_t	ds_len;
@@ -66,5 +78,9 @@ void hyperv_dma_free(struct hyperv_dma *);
 int vmbus_dma_alloc(struct vmbus_transport *);
 int vmbus_dma_free(struct vmbus_transport *);
 #endif
+#else
+void		hyperv_dma_map_paddr(void *arg, bus_dma_segment_t *segs,
+		    int nseg, int error);
+#endif /* __VMS */
 
-#endif /* _HYPERV_BUSDMA_H_ */
+#endif	/* !_HYPERV_BUSDMA_H_ */

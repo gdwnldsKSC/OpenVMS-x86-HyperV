@@ -24,22 +24,37 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/*
- * FreeBSD 14.3 hyperv_busdma.c. OpenVMS supplies contiguous extents in
- * place of bus_dma segments. Only the first byte of a range has a single
- * base address. Both GPADLs and StorVSC use the ordered frame list.
- */
-#include "hyperv_busdma.h"
+#ifdef __VMS
+#include <hyperv_busdma.h>
 #include "storvsc.h"
+#else
+#include <sys/cdefs.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/bus.h>
 
-/* The caller owns the mapping until completion or confirmed teardown. */
+#include <machine/bus.h>
+
+#include <dev/hyperv/include/hyperv_busdma.h>
+
+#define HYPERV_DMA_MASK	(BUS_DMA_WAITOK | BUS_DMA_NOWAIT | BUS_DMA_ZERO)
+#endif
+
+#ifdef __VMS
+/* OpenVMS supplies all IOBD extents synchronously. Validate the full
+ * frame list before publishing the address of the first byte. */
 int
 hyperv_dma_load(struct hyperv_dma *dma, void *va, uint32_t size,
     const struct hyperv_segment *segs, uint32_t nseg, uint64_t *pages,
     uint32_t capacity)
+#else
+void
+hyperv_dma_map_paddr(void *arg, bus_dma_segment_t *segs, int nseg, int error)
+#endif
 {
+#ifdef __VMS
 	uint32_t i, j, left, count = 0, used = 0;
-	bus_addr_t addr;
+	bus_addr_t addr, *paddr;
 
 	if (dma == NULL || va == NULL || size == 0 || segs == NULL ||
 	    nseg == 0 || pages == NULL || dma->vaddr != NULL ||
@@ -76,13 +91,25 @@ hyperv_dma_load(struct hyperv_dma *dma, void *va, uint32_t size,
 		return (EINVAL);
 
 	dma->vaddr = va;
-	dma->paddr = segs[0].ds_addr;
+	paddr = &dma->paddr;
+#else
+	bus_addr_t *paddr = arg;
+
+	if (error)
+		return;
+
+	KASSERT(nseg == 1, ("too many segments %d!", nseg));
+#endif /* __VMS */
+	*paddr = segs->ds_addr;
+#ifdef __VMS
 	dma->size = size;
 	dma->pages = pages;
 	dma->page_count = count;
 	return (0);
+#endif
 }
 
+#ifdef __VMS
 int
 hyperv_dma_rings(const struct hyperv_dma *dma, uint32_t txsize,
     struct vmbus_chan_br *rings)
@@ -116,8 +143,9 @@ hyperv_dma_io(const struct hyperv_dma *dma, uint32_t offset, uint32_t length,
 
 	start = (dma->paddr & VMBUS_PAGE_MASK) + (uint64_t)offset;
 	end = start + length - 1;
-	first = start >> VMBUS_PAGE_SHIFT;
-	last = end >> VMBUS_PAGE_SHIFT;
+	/* At most UINT32_MAX bytes plus the initial offset, so indexes fit in 21 bits. */
+	first = (uint32_t)(start >> VMBUS_PAGE_SHIFT);
+	last = (uint32_t)(end >> VMBUS_PAGE_SHIFT);
 	if (last >= dma->page_count)
 		return (EINVAL);
 	io->data = (uint8_t *)dma->vaddr + offset;
@@ -127,3 +155,4 @@ hyperv_dma_io(const struct hyperv_dma *dma, uint32_t offset, uint32_t length,
 	io->offset = start & VMBUS_PAGE_MASK;
 	return (0);
 }
+#endif /* __VMS */

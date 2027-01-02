@@ -31,6 +31,9 @@ main(void)
 	CHECK(dma.vaddr == NULL);
 	segs[1].ds_addr = (uint64_t)1 << 36;
 	CHECK(hyperv_dma_load(&dma, va, 16384, segs, 2, pages, 4) == 0);
+	/* Reject a second load before it can overwrite the borrowed PFN list. */
+	CHECK(hyperv_dma_load(&dma, va + 8192, 8192, segs + 1, 1, pages, 4) == EINVAL);
+	CHECK(dma.pool == NULL && dma.allocated == 0);
 	CHECK(hyperv_dma_rings(&dma, FRAME, &br) == EINVAL);
 	CHECK(hyperv_dma_rings(&dma, 8192, &br) == 0);
 	CHECK(br.cbr == va && br.cbr_page_count == 4 && br.cbr_pages == pages);
