@@ -14,6 +14,7 @@ struct test_vector {
 	void *arg;
 	unsigned vector, waits, callbacks, polls;
 	volatile unsigned deliveries, wakes, in_ast, wrong_context;
+	bool stall_once;
 	int bind_error, unbind_error;
 };
 
@@ -112,6 +113,11 @@ drain(struct vmbus_channel *ch, void *arg)
 		v->wrong_context++;
 		return;
 	}
+	CHECK(ch->ch_rxbr.rxbr_imask == 1);
+	if (v->stall_once) {
+		v->stall_once = false;
+		return;
+	}
 	CHECK(vmbus_rxbr_read(&ch->ch_rxbr, &data, sizeof(data), 0, &signal) == 0);
 	CHECK(data == 0x12345678);
 	v->callbacks++;
@@ -204,12 +210,27 @@ main(void)
 	deliver();
 	CHECK(last[1] == 0x80000001U && !intr.pending && vector.wakes == 2);
 
+	/* Stall just once so a broken drain loop fails instead of spinning. */
+	sc.event_id = ch.ch_id = 63;
+	CHECK(vmbus_txbr_write(&tx, &iov, 1, &signal) == 0 && signal);
+	vector.stall_once = true;
+	*flags |= 0x80000000U;
+	deliver();
+	vmbus_intr_dispatch(&intr);
+	CHECK(!vector.stall_once && vector.callbacks == 2 && !intr.pending);
+	CHECK(!ch.ch_rxbr.rxbr_imask && !vmbus_rxbr_empty(&ch.ch_rxbr));
+	*flags |= 0x80000000U;
+	deliver();
+	vmbus_intr_dispatch(&intr);
+	CHECK(vector.callbacks == 3 && vector.wakes == 4 && *flags == 4);
+	CHECK(!intr.pending && !ch.ch_rxbr.rxbr_imask && vmbus_rxbr_empty(&ch.ch_rxbr));
+	puts("PASS  VMBus stalled callback unmasks the ring and resumes on a new event");
+
 	CHECK(vmbus_intr_teardown(&intr) == EBUSY && intr.enabled);
-	ch.ch_id = 63;
 	sc.event_id = 0;
 	*flags |= 0x80000000U;
 	deliver();
-	CHECK(*flags == 0x80000004U && vector.wakes == 2);
+	CHECK(*flags == 0x80000004U && vector.wakes == 4);
 	t.owner = NULL;
 	vector.unbind_error = EIO;
 	CHECK(vmbus_intr_teardown(&intr) == EISCONN);
@@ -217,7 +238,7 @@ main(void)
 	*slot = 1;
 	deliver();
 	vmbus_intr_dispatch(&intr);
-	CHECK(intr.pending == 0 && vector.wakes == 2 && vector.callbacks == 2);
+	CHECK(intr.pending == 0 && vector.wakes == 4 && vector.callbacks == 3);
 	vmbus_intr_wait(&t, VMBUS_INTR_CHANNEL);
 	CHECK(vector.polls == 1 && vector.waits == 1);
 	vector.unbind_error = 0;

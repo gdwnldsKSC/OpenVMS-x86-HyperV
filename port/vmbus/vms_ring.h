@@ -18,8 +18,8 @@
 /* FreeBSD non-INVARIANTS build. No calls to user-mode diagnostics. */
 #define KASSERT(condition, message) ((void)0)
 #define vmbus_chan_printf(c, ...) ((void)0)
-#define __predict_false(condition) (condition)
 #endif
+#define __predict_false(condition) (condition)
 #include <builtins.h>
 #include <errno.h>
 #include <stdbool.h>

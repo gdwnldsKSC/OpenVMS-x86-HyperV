@@ -29,7 +29,7 @@
 #ifdef __VMS
 /* OpenVMS supplies caller-owned rings and a serialized message transport. */
 #include <limits.h>
-#include "vmbus_chanvar.h"
+#include "vmbus_intr.h"
 
 #ifndef __offsetof
 #define __offsetof offsetof
@@ -38,7 +38,6 @@
 #ifdef VMBUS_USER_TEST
 #include <stdio.h>
 #define vmbus_chan_printf(c, ...) fprintf(stderr, __VA_ARGS__)
-#define __predict_false(condition) (condition)
 #endif
 
 static __inline void
@@ -1640,15 +1639,26 @@ vmbus_chan_recv_peek_call(struct vmbus_channel *chan, int data_len,
 	    cb, cbarg));
 }
 
+#endif /* !__VMS */
 static void
+#ifdef __VMS
+vmbus_chan_task(struct vmbus_channel *chan)
+{
+#else
 vmbus_chan_task(void *xchan, int pending __unused)
 {
 	struct vmbus_channel *chan = xchan;
+#endif
 	vmbus_chan_callback_t cb = chan->ch_cb;
 	void *cbarg = chan->ch_cbarg;
 
+#ifdef __VMS
+	/* The ISR records events. Only this worker may touch the ring. */
+	vmbus_rxbr_intr_mask(&chan->ch_rxbr);
+#else
 	KASSERT(chan->ch_poll_intvl == 0,
 	    ("chan%u: interrupted in polling mode", chan->ch_id));
+#endif
 
 	/*
 	 * Optimize host to guest signaling by ensuring:
@@ -1664,6 +1674,9 @@ vmbus_chan_task(void *xchan, int pending __unused)
 	 */
 	for (;;) {
 		uint32_t left;
+#ifdef __VMS
+		uint32_t before = chan->ch_rxbr.rxbr_rindex;
+#endif
 
 		cb(chan, cbarg);
 
@@ -1672,10 +1685,35 @@ vmbus_chan_task(void *xchan, int pending __unused)
 			/* No more data in RX bufring; done */
 			break;
 		}
+#ifdef __VMS
+		/* Leave signaling enabled if the callback made no progress. */
+		if (before == chan->ch_rxbr.rxbr_rindex)
+			break;
+#endif
 		vmbus_rxbr_intr_mask(&chan->ch_rxbr);
 	}
 }
 
+#ifdef __VMS
+void
+vmbus_intr_dispatch(struct vmbus_intr *intr)
+{
+	struct vmbus_softc *sc;
+	struct vmbus_channel *chan;
+
+	if (!atomic_load_acq_32(&intr->enabled) ||
+	    !(vmbus_clear_bits(&intr->pending, VMBUS_INTR_CHANNEL) & VMBUS_INTR_CHANNEL))
+		return;
+	sc = intr->transport->owner;
+	if (sc == NULL || sc->primary == NULL)
+		return;
+	chan = sc->primary;
+	if (chan->ch_opened && chan->ch_cb != NULL &&
+	    atomic_load_acq_32(&sc->event_id) == chan->ch_id &&
+	    !vmbus_rxbr_empty(&chan->ch_rxbr))
+		vmbus_chan_task(chan);
+}
+#else
 static void
 vmbus_chan_task_nobatch(void *xchan, int pending __unused)
 {
@@ -1820,6 +1858,28 @@ vmbus_chan_polldis_task(void *xchan, int pending __unused)
 	taskqueue_enqueue(chan->ch_tq, &chan->ch_task);
 }
 
+#endif /* __VMS */
+#ifdef __VMS
+static __inline uint32_t
+vmbus_event_flags_proc(struct vmbus_softc *sc, volatile uint32_t *event_flags)
+{
+	uint32_t chid, mask, word;
+
+	if (sc == NULL)
+		return (0);
+	chid = atomic_load_acq_32(&sc->event_id);
+	if (chid == 0 || chid >= VMBUS_CHAN_MAX)
+		return (0);
+
+	/* Only the primary belongs to this worker. Preserve adjacent bits. */
+	word = chid >> VMBUS_EVTFLAG_SHIFT;
+	mask = 1U << (chid & VMBUS_EVTFLAG_MASK);
+	if ((event_flags[word] & mask) == 0)
+		return (0);
+	if (vmbus_clear_bits(&event_flags[word], mask) & mask)
+		return (VMBUS_INTR_CHANNEL);
+	return (0);
+#else
 static __inline void
 vmbus_event_flags_proc(struct vmbus_softc *sc, volatile u_long *event_flags,
     int flag_cnt)
@@ -1855,10 +1915,16 @@ vmbus_event_flags_proc(struct vmbus_softc *sc, volatile u_long *event_flags,
 			taskqueue_enqueue(chan->ch_tq, &chan->ch_task);
 		}
 	}
+#endif
 }
 
+#ifdef __VMS
+uint32_t
+vmbus_event_proc(struct vmbus_softc *sc, struct vmbus_evtflags *events)
+#else
 void
 vmbus_event_proc(struct vmbus_softc *sc, int cpu)
+#endif
 {
 	struct vmbus_evtflags *eventf;
 
@@ -1866,11 +1932,17 @@ vmbus_event_proc(struct vmbus_softc *sc, int cpu)
 	 * On Host with Win8 or above, the event page can be checked directly
 	 * to get the id of the channel that has the pending interrupt.
 	 */
+#ifdef __VMS
+	eventf = events + VMBUS_SINT_MESSAGE;
+	return (vmbus_event_flags_proc(sc, eventf->evt_flags));
+#else
 	eventf = VMBUS_PCPU_GET(sc, event_flags, cpu) + VMBUS_SINT_MESSAGE;
 	vmbus_event_flags_proc(sc, eventf->evt_flags,
 	    VMBUS_PCPU_GET(sc, event_flags_cnt, cpu));
+#endif
 }
 
+#ifndef __VMS
 void
 vmbus_event_proc_compat(struct vmbus_softc *sc, int cpu)
 {

@@ -31,7 +31,7 @@
  */
 #ifdef __VMS
 /* The OpenVMS transport posts messages and bounds the wait for replies. */
-#include "vmbus_chanvar.h"
+#include "vmbus_intr.h"
 
 #ifndef __unused
 #define __unused
@@ -933,12 +933,24 @@ vmbus_msg_task(void *xsc, int pending __unused)
 		}
 	}
 }
+#endif /* __VMS */
+#ifdef __VMS
+/* SINT2 only. Leave the message slot and EOM to the serialized worker. */
+static __inline uint32_t
+vmbus_handle_intr1(struct vmbus_transport *t)
+#else
 static __inline int
 vmbus_handle_intr1(struct vmbus_softc *sc, struct trapframe *frame, int cpu)
+#endif
 {
 	volatile struct vmbus_message *msg;
 	struct vmbus_message *msg_base;
 
+#ifdef __VMS
+	uint32_t work;
+
+	msg_base = t->msg.vaddr;
+#else
 	msg_base = VMBUS_PCPU_GET(sc, message, cpu);
 
 	/*
@@ -947,6 +959,7 @@ vmbus_handle_intr1(struct vmbus_softc *sc, struct trapframe *frame, int cpu)
 	 * TODO: move this to independent IDT vector.
 	 */
 	vmbus_handle_timer_intr1(msg_base, frame);
+#endif
 	/*
 	 * Check events.  Hot path for network and storage I/O data; high rate.
 	 *
@@ -954,21 +967,48 @@ vmbus_handle_intr1(struct vmbus_softc *sc, struct trapframe *frame, int cpu)
 	 * As recommended by the Windows guest fellows, we check events before
 	 * checking messages.
 	 */
+#ifdef __VMS
+	work = vmbus_event_proc(t->owner, t->event.vaddr);
+#else
 	sc->vmbus_event_proc(sc, cpu);
+#endif
 
 	/*
 	 * Check messages.  Mainly management stuffs; ultra low rate.
 	 */
 	msg = msg_base + VMBUS_SINT_MESSAGE;
 	if (__predict_false(msg->msg_type != HYPERV_MSGTYPE_NONE)) {
+#ifdef __VMS
+		work |= VMBUS_INTR_MESSAGE;
+#else
 		taskqueue_enqueue(VMBUS_PCPU_GET(sc, message_tq, cpu),
 		    VMBUS_PCPU_PTR(sc, message_task, cpu));
+#endif
 	}
 
+#ifdef __VMS
+	return (work);
+#else
 	return (FILTER_HANDLED);
+#endif
 }
 
 void
+#ifdef __VMS
+vmbus_handle_intr(void *arg)
+{
+	struct vmbus_intr *intr = arg;
+	uint32_t work, old;
+
+	if (atomic_load_acq_32(&intr->enabled) == 0)
+		return;
+	work = vmbus_handle_intr1(intr->transport);
+	if (work != 0) {
+		old = __ATOMIC_OR_LONG(&intr->pending, work);
+		if (work & ~old)
+			intr->ops->notify(intr->arg);
+	}
+#else
 vmbus_handle_intr(struct trapframe *trap_frame)
 {
 	struct vmbus_softc *sc = vmbus_get_softc();
@@ -992,8 +1032,10 @@ vmbus_handle_intr(struct trapframe *trap_frame)
 	 * Enable preemption.
 	 */
 	critical_exit();
+#endif
 }
 
+#ifndef __VMS
 static void
 vmbus_synic_setup(void *xsc)
 {
@@ -1960,4 +2002,4 @@ vmbus_sysinit(void *arg __unused)
  */
 SYSINIT(vmbus_initialize, SI_SUB_SMP, SI_ORDER_ANY, vmbus_sysinit, NULL);
 #endif	/* !EARLY_AP_STARTUP */
-#endif /* __VMS */
+#endif /* !__VMS */

@@ -34,10 +34,12 @@ $ link/executable=[.tests]dma_test.exe [.tests]dma_test.obj,[.tests]hyperv_busdm
 $ link/executable=[.tests]hypercall_test.exe -
     [.tests]hypercall_test.obj,[.tests]hyperv_x86.obj,[.tests]vms_synic.obj
 $ link/executable=[.tests]interrupt_test.exe -
-    [.tests]interrupt_test.obj,[.tests]vmbus_intr.obj,[.tests]vmbus_br.obj
+    [.tests]interrupt_test.obj,[.tests]vmbus_intr.obj, -
+    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]synic_test.exe -
     [.tests]synic_test.obj,[.tests]vms_synic.obj,[.tests]hyperv_x86.obj, -
-    [.tests]vmbus_platform.obj,[.tests]vmbus_intr.obj,[.tests]vmbus_br.obj
+    [.tests]vmbus_platform.obj,[.tests]vmbus_intr.obj, -
+    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]transport_test.exe -
     [.tests]transport_test.obj,[.tests]channel_peer.obj, -
     [.tests]vmbus_transport.obj,[.tests]vmbus_intr.obj, -

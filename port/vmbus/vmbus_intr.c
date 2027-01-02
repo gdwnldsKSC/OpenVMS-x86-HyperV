@@ -26,66 +26,8 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/*
- * FreeBSD 14.3 vmbus.c and vmbus_chan.c, one channel on one VP.
- * The interrupt handler touches only wired flags and the SINT2 slot.
- * The serialized worker retains ownership of the rings, channel and EOM.
- */
+/* OpenVMS vector binding and bounded waits for the serialized worker. */
 #include "vmbus_intr.h"
-
-static __inline uint32_t
-vmbus_event_flags_proc(struct vmbus_softc *sc, volatile uint32_t *event_flags)
-{
-	uint32_t chid, mask;
-
-	if (sc == NULL)
-		return (0);
-	chid = atomic_load_acq_32(&sc->event_id);
-	if (chid == 0 || chid >= VMBUS_CHAN_MAX)
-		return (0);
-
-	/* FreeBSD swaps every word and dispatches all its channels. Only our
-	 * bit belongs to this primary. Preserve neighboring channels' bits. */
-	mask = 1U << (chid % 32);
-	if ((event_flags[chid / 32] & mask) == 0)
-		return (0);
-	if (vmbus_clear_bits(&event_flags[chid / 32], mask) & mask)
-		return (VMBUS_INTR_CHANNEL);
-	return (0);
-}
-
-static __inline uint32_t
-vmbus_handle_intr1(struct vmbus_transport *t)
-{
-	volatile struct vmbus_message *msg;
-	volatile uint32_t *flags = t->event.vaddr;
-	uint32_t work;
-
-	/* As in FreeBSD, check channel events before management messages. */
-	flags += VMBUS_SINT_MESSAGE * VMBUS_EVTFLAGS_SIZE / sizeof(*flags);
-	work = vmbus_event_flags_proc(t->owner, flags);
-
-	msg = (volatile struct vmbus_message *)t->msg.vaddr + VMBUS_SINT_MESSAGE;
-	if (msg->msg_type != HYPERV_MSGTYPE_NONE)
-		work |= VMBUS_INTR_MESSAGE;
-	return (work);
-}
-
-void
-vmbus_handle_intr(void *arg)
-{
-	struct vmbus_intr *intr = arg;
-	uint32_t work, old;
-
-	if (atomic_load_acq_32(&intr->enabled) == 0)
-		return;
-	work = vmbus_handle_intr1(intr->transport);
-	if (work != 0) {
-		old = __ATOMIC_OR_LONG(&intr->pending, work);
-		if (work & ~old)
-			intr->ops->notify(intr->arg);
-	}
-}
 
 void
 vmbus_intr_wait(struct vmbus_transport *t, uint32_t bit)
@@ -102,46 +44,6 @@ vmbus_intr_wait(struct vmbus_transport *t, uint32_t bit)
 	}
 	if (t->poll != NULL)
 		t->poll(t->arg);
-}
-
-/* FreeBSD vmbus_chan_task, masked and drained by the serialized worker.
- * A callback must consume data. Avoid spinning on a stalled consumer. */
-static void
-vmbus_chan_task(struct vmbus_channel *chan)
-{
-	vmbus_chan_callback_t cb = chan->ch_cb;
-	void *cbarg = chan->ch_cbarg;
-
-	vmbus_rxbr_intr_mask(&chan->ch_rxbr);
-	for (;;) {
-		uint32_t left, before = chan->ch_rxbr.rxbr_rindex;
-
-		cb(chan, cbarg);
-
-		left = vmbus_rxbr_intr_unmask(&chan->ch_rxbr);
-		if (left == 0 || before == chan->ch_rxbr.rxbr_rindex)
-			break;
-		vmbus_rxbr_intr_mask(&chan->ch_rxbr);
-	}
-}
-
-void
-vmbus_intr_dispatch(struct vmbus_intr *intr)
-{
-	struct vmbus_softc *sc;
-	struct vmbus_channel *chan;
-
-	if (!atomic_load_acq_32(&intr->enabled) ||
-	    !(vmbus_clear_bits(&intr->pending, VMBUS_INTR_CHANNEL) & VMBUS_INTR_CHANNEL))
-		return;
-	sc = intr->transport->owner;
-	if (sc == NULL || sc->primary == NULL)
-		return;
-	chan = sc->primary;
-	if (chan->ch_opened && chan->ch_cb != NULL &&
-	    atomic_load_acq_32(&sc->event_id) == chan->ch_id &&
-	    !vmbus_rxbr_empty(&chan->ch_rxbr))
-		vmbus_chan_task(chan);
 }
 
 int
