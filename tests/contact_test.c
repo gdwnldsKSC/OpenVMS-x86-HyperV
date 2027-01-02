@@ -40,7 +40,8 @@ static unsigned allocations, frees, signals, triggers, released, replies;
 static unsigned opened, mapped, open_error, detach_error, version, limit;
 static struct lun_peer probe;
 static enum { EMPTY_REPORT, DISK_DVD, MANY_LUNS, REJECT_REPORT, MISS_READ,
-    BAD_PVD, NO_PROBE_PAGE } media;
+    BAD_PVD, NO_PROBE_PAGE, NATIVE_PAIR } media;
+#define DVD_LUN ((media == NATIVE_PAIR || media == BAD_PVD) ? 1U : 4U)
 static bool probe_mapped, probe_freed, attention, lost_read;
 static unsigned report_error, listed, fallback, done, read_count, dvd_pvd;
 static unsigned scsi_error, lun_events, read_events, results, descriptors;
@@ -108,11 +109,11 @@ hv_boot_trace(enum hv_event event, unsigned a, unsigned b, unsigned c)
 		fallback = c;
 	}
 	if (event == HV_EVT_LUN) {
-		CHECK((a == 1 && !b && c == 512) || (a == 5 && b == 5 && c == 2048));
+		CHECK((a == 1 && !b && c == 512) || (a == DVD_LUN + 1 && b == 5 && c == 2048));
 		lun_events++;
 	}
 	if (event == HV_EVT_READ) {
-		CHECK((a == 1 && !b && c == 512) || (a == 5 && b == 16 && c == 2048));
+		CHECK((a == 1 && !b && c == 512) || (a == DVD_LUN + 1 && b == 16 && c == 2048));
 		read_events++;
 	}
 	if (event == HV_EVT_RESULT && !a) {
@@ -209,7 +210,7 @@ probe_step(void)
 		[LUN_READ512] = { 512, 10, { 0x28, 0, 0, 0, 0, 0, 0, 0, 1 } },
 		[LUN_READ2048] = { 2048, 10, { 0x28, 0, 0, 0, 0, 16, 0, 0, 1 } }
 	};
-	static const uint8_t sparse[] = { 0, 4, 8, 10, 11, 17, 29, 37, 52 };
+	const uint8_t sparse[] = { 0, DVD_LUN, 8, 10, 11, 17, 29, 37, 52 };
 	enum lun_phase phase = probe.next;
 	unsigned bytes = command[phase].bytes, i, lun, pos;
 	unsigned count = media == EMPTY_REPORT ? 0 : media == MANY_LUNS ? sizeof(sparse) : 2;
@@ -267,7 +268,7 @@ probe_step(void)
 		break;
 	case LUN_INQUIRY:
 		probe.inquiries++;
-		if (lun && lun != 4) {
+		if (lun && lun != DVD_LUN) {
 			completion[30] = 8;	/* no such device */
 			bytes = 0;
 			break;
@@ -654,12 +655,14 @@ main(void)
 	CHECK(probe.inquiries == 2 && probe.capacities == 3 && probe.wide == 1 && attention);
 	CHECK(probe.reads == 2 && lun_events == 2 && read_events == 2 && results == 2);
 	CHECK(done == 1 && !scsi_error && read_count == 2 && dvd_pvd && descriptors == 1 && probe_freed);
+	CHECK(children.sampled[0].blocks == 0x100000001ULL && !children.sampled[1].blocks);
 	restored();
 	puts("PASS  polling SINT2, monitor notifications and VSTOR version fallback");
 	puts("PASS  REPORT LUNS, capacity 16, unit attention retry and disk/DVD READ(10)");
 	media = MANY_LUNS;
 	CHECK(CONTACT(1) == ENXIO && listed == 9 && !fallback && probe.inquiries == 8);
 	CHECK(done == 1 && scsi_error == ENXIO && probe.reads == 2);
+	CHECK(!children.sampled[0].blocks && !children.sampled[1].blocks);
 	CHECK(probe_freed && read_count == 2 && dvd_pvd && acks == 1);
 	restored();
 	media = REJECT_REPORT;
@@ -670,9 +673,19 @@ main(void)
 	restored();
 	media = BAD_PVD;
 	CHECK(!CONTACT(1) && probe.reads == 2 && results == 2 && !descriptors);
+	CHECK(children.sampled[0].blocks && !children.sampled[1].blocks);
 	CHECK(probe_freed && read_count == 2 && !dvd_pvd && acks == 1);
 	restored();
 	puts("PASS  empty and bounded sparse reports, sequential fallback and invalid PVD");
+	media = NATIVE_PAIR;
+	CHECK(!CONTACT(1) && acks == 1 && probe_freed && frees == 1);
+	CHECK(children.sampled[0].lun == 0 && !children.sampled[0].type &&
+	    children.sampled[0].block_size == 512 && children.sampled[0].blocks == 0x100000001ULL);
+	CHECK(children.sampled[1].lun == 1 && children.sampled[1].type == 5 &&
+	    children.sampled[1].block_size == 2048 && children.sampled[1].blocks == 1024);
+	CHECK(!children.sampled[0].vendor[0] && !children.sampled[1].product[0]);
+	restored();
+	puts("PASS  offline geometry follows LUN numbers and excludes invalid DVD signatures");
 	media = NO_PROBE_PAGE;
 	CHECK(CONTACT(1) == ENOMEM && !probe_freed && !probe.reports && frees == 1 && acks == 1);
 	CHECK(done == 1 && scsi_error == ENOMEM && !read_count);
@@ -818,7 +831,9 @@ main(void)
 	CHECK(!vmbus_platform_stop(&platform));
 	restored();
 	lose_ack = true;
+	media = NATIVE_PAIR;
 	CHECK(CONTACT(1) == EISCONN && t.owner == &bus && t.unloading && platform.transport == &t);
+	CHECK(probe.reads == 2 && !children.sampled[0].blocks && !children.sampled[1].blocks);
 	CHECK(!acks && unloads == 1);
 	CHECK(vmbus_platform_stop(&platform) == EBUSY && (regs[0x83] & 1));
 	lose_ack = false;

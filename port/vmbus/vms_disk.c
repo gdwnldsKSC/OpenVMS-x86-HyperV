@@ -6,6 +6,10 @@
  * Never acquire the I/O database mutex or edit its lists at fork IPL. */
 #include "vms_disk.h"
 #include "vms_boot.h"
+#ifdef HV_BOOT_CONTACT
+#include "vms_children.h"
+#include <spldef.h>
+#endif
 #include "scsi_all.h"
 #include <dcdef.h>
 #include <devdef.h>
@@ -74,7 +78,7 @@ invalidate(struct hv_unit *unit)
 }
 
 static void
-publish(struct hv_disks *set, struct hv_slot *slot)
+describe(struct hv_disks *set, struct hv_slot *slot)
 {
 	struct hv_unit *unit = slot->unit;
 	UCB *ucb = (UCB *)unit;
@@ -108,6 +112,14 @@ publish(struct hv_disks *set, struct hv_slot *slot)
 	}
 #endif
 	ucb->ucb$b_devclass = DC$_DISK;
+}
+
+static void
+publish(struct hv_disks *set, struct hv_slot *slot)
+{
+	UCB *ucb = (UCB *)slot->unit;
+
+	describe(set, slot);
 	ucb->ucb$l_devchar |= DEV$M_AVL;
 	mb();
 	ucb->ucb$v_online = 1;
@@ -134,6 +146,22 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 	mb();
 	unit = slot->unit;
 	ucb = (UCB *)unit;
+#ifdef HV_BOOT_CONTACT
+	/* A late unit sees only the geometry from the completed probe. */
+	if (set->storage || set->cpu || atomic_load_acq_32(&set->enabled) ||
+	    !slot->present || unit == NULL || unit->lun != NULL)
+		return;
+	if (!available(set, ucb, 1 + (slot - set->slot)) ||
+	    ucb->ucb$b_devclass != DC$_MISC || ucb->ucb$b_flck != SPL$C_IOLOCK8) {
+		/* Permit the same UCB to retry after a transient power or timer flag. */
+		vmbus_clear_bits(&slot->state, UNIT_PRESENT);
+		return;
+	}
+	describe(set, slot);
+	HV_TRACE(NATIVE_DISK, ucb->ucb$w_unit, unit->lun->type, unit->lun->block_size);
+	HV_TRACE(NATIVE_FLAGS, !ucb->ucb$v_online && !ucb->ucb$v_valid,
+	    !!(ucb->ucb$l_devchar & DEV$M_SWL), !!(ucb->ucb$l_devchar & DEV$M_AVL));
+#else
 	/* Preserve a late UCB for the next inventory while offline. */
 	if (!atomic_load_acq_32(&set->enabled))
 		return;
@@ -143,6 +171,7 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 		return;
 	}
 	publish(set, slot);
+#endif
 }
 
 /* Called during serialized configuration, never with a borrowed UCB. */
@@ -156,10 +185,23 @@ hv_disk_unit(struct hv_disks *set, UCB *ucb)
 	if (!n || n >= HV_UNITS || ucb->ucb$w_size < sizeof(*unit))
 		return (SS$_DEVOFFLINE);
 	slot = &set->slot[n - 1];
+#ifdef HV_BOOT_CONTACT
+	if (n > HV_BOOT_SLOTS || !available(set, ucb, n) ||
+	    ucb->ucb$b_flck != SPL$C_IOLOCK8)
+		return (SS$_DEVOFFLINE);
+	if (slot->unit == unit && unit->lun != NULL)
+		return (unit->lun == &slot->lun && slot->present &&
+		    ucb->ucb$b_devclass == DC$_DISK &&
+		    (ucb->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) == DEV$M_SWL ?
+		    SS$_NORMAL : SS$_DEVOFFLINE);
+	if (ucb->ucb$b_devclass != DC$_MISC)
+		return (SS$_DEVOFFLINE);
+#else
 	if (ucb->ucb$v_online || (slot->unit == unit && unit->lun != NULL))
 		return (hv_qio_target(ucb) == set ? SS$_NORMAL : SS$_DEVOFFLINE);
 	if (!available(set, ucb, n))
 		return (SS$_DEVOFFLINE);
+#endif
 	if (slot->unit == NULL) {
 		ucb->ucb$b_devclass = DC$_MISC;
 		unit->lun = NULL;
@@ -380,6 +422,38 @@ supported(const struct hv_disks *set, const struct storvsc_lun *dev)
 	    (dev->block_size == 512 || dev->block_size == 2048 || dev->block_size == 4096) &&
 	    dev->blocks <= (UINT64_MAX - INT32_MAX) / (dev->block_size / VMS_BLOCK));
 }
+
+#ifdef HV_BOOT_CONTACT
+/* Commit the geometry only after the probe has released all ownership.
+ * The UCB and LUN can arrive in either order, as on the normal path. */
+void
+hv_disk_snapshot(struct hv_disks *set, const struct storvsc_lun *sampled)
+{
+	unsigned i, count = 0, bound = 0;
+
+	if (set->storage || set->cpu || atomic_load_acq_32(&set->enabled))
+		return;
+	set->max_transfer = VMBUS_PAGE_SIZE;
+	for (i = 0; i < HV_BOOT_SLOTS; ++i) {
+		struct hv_slot *slot = &set->slot[i];
+		const struct storvsc_lun *dev = &sampled[i];
+
+		if (slot->present || dev->port || dev->path_id || dev->target_id ||
+		    dev->lun != i || !supported(set, dev))
+			continue;
+		if (!(dev->type == 0 && dev->block_size != 2048) &&
+		    !(dev->type == 5 && dev->block_size == 2048 && dev->blocks > 16))
+			continue;
+		slot->lun = *dev;
+		slot->present = true;
+		count++;
+		arrive(set, slot, LUN_PRESENT);
+		if (slot->unit && slot->unit->lun == &slot->lun)
+			bound++;
+	}
+	HV_TRACE(NATIVE_SCAN, count, HV_BOOT_SLOTS, bound);
+}
+#endif
 
 int
 hv_disk_packack(struct hv_disks *set, struct hv_unit *unit)

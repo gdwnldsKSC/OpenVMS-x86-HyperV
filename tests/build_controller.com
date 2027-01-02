@@ -5,7 +5,8 @@ $ on warning then exit $status
 $ if f$search("[.tests]controller.dir") .eqs. "" then create/directory [.tests.controller]
 $ defs = "(VMBUS_KERNEL,VMBUS_PRIVATE_ISR)"
 $ if p1 .eqs. "DIAG" then defs = "(VMBUS_KERNEL,VMBUS_PRIVATE_ISR,HV_BOOT_DIAG)"
-$ if (p1 .nes. "") .and. (p1 .nes. "DIAG") then exit 44
+$ if p1 .eqs. "CONTACT" then defs = "(VMBUS_KERNEL,VMBUS_PRIVATE_ISR,HV_BOOT_DIAG,HV_BOOT_CONTACT)"
+$ if (p1 .nes. "") .and. (p1 .nes. "DIAG") .and. (p1 .nes. "CONTACT") then exit 44
 $ options = "/standard=relaxed/define=" + defs + -
     "/assume=noclean_parameters/instruction=nofloat/pointer_size=32/names=shortened" + -
     "/include=([.port.include],[.port.vmbus],[.port.storvsc],[.tests]," + -
@@ -66,6 +67,18 @@ $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]
     [.tests.controller]hyperv_busdma.obj, -
     sys$library:vms$volatile_private_interfaces.olb/include=(driver_tables,driver_table_init,bugcheck_codes)
 $ run [.tests.controller]controller_test.exe
+$ if p1 .eqs. "CONTACT"
+$ then
+$   define/user hv_test_retry_unit 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_contact_error 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_release_error 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_retained 1
+$   run [.tests.controller]controller_test.exe
+$   exit 1
+$ endif
 $ define/user hv_test_discover 1
 $ run [.tests.controller]controller_test.exe
 $ if p1 .eqs. "DIAG"

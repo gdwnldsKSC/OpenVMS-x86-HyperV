@@ -40,7 +40,7 @@ extern volatile unsigned int SMP$GL_ACTIVE_CPUS;
 
 struct hv_controller {
 #ifdef HV_BOOT_DIAG
-	/* The NOVECTOR diagnostic binding has no ISR or disk units. */
+	/* The NOVECTOR binding never installs an ISR or enables disk I/O. */
 	BUSARRAYENTRY *probe_bae;
 	CRB *probe_crb;
 	IDB *probe_idb;
@@ -279,6 +279,14 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 		}
 	}
 	HV_TRACE(PROBED, error, probe, release);
+#ifdef HV_BOOT_CONTACT
+	/* No boot-time UCB may expose a host mapping. Commit only once the
+	 * channel, transport pages and register overlays have all gone. */
+	if (!error && !release && sc->probed && !sc->children.rings.vaddr &&
+	    !sc->children.probe.vaddr && !sc->children.channel.ch_vmbus &&
+	    probe_valid(sc, sc->probe_idb, sc->unit, 4))
+		hv_disk_snapshot(&sc->disks, sc->children.sampled);
+#endif
 	/* Never reuse a transport whose cleanup failed. */
 	sc->probed = sc->probed || !error || release != 0;
 out:
@@ -480,6 +488,10 @@ hv_ctrlinit(IDB *idb, DDB *ddb, CRB *crb)
 		sc->probe_crb = crb;
 		sc->probe_idb = idb;
 		sc->ddb = ddb;
+#ifdef HV_BOOT_CONTACT
+		sc->disks.ddb = ddb;
+		sc->disks.crb = crb;
+#endif
 		HV_TRACE(PREFLIGHT, 1, crb_link(bae, crb), 1);
 		return (SS$_NORMAL);
 	}
@@ -634,6 +646,21 @@ hv_unitinit(IDB *idb, UCB *unit)
 
 #ifdef HV_BOOT_DIAG
 	if (sc->probe_bae != NULL) {
+#ifdef HV_BOOT_CONTACT
+		/* Nonzero executive units can arrive on either side of preflight.
+		 * They never own the controller fork or start another connection. */
+		if (unit != NULL && unit->ucb$w_unit != 0) {
+			int status = SS$_DEVOFFLINE;
+
+			if (unit->ucb$w_unit <= HV_BOOT_SLOTS &&
+			    idb == sc->probe_idb &&
+			    controller_entry(idb, sc->probe_crb, false) == sc->probe_bae &&
+			    probe_route(sc->probe_bae, idb, sc->probe_crb))
+				status = hv_disk_unit(&sc->disks, unit);
+			HV_TRACE(NATIVE_SLOT, unit->ucb$w_unit, status & 1, unit->ucb$w_size);
+			return (status);
+		}
+#endif
 		if (!probe_valid(sc, idb, unit, 2))
 			return (SS$_DEVOFFLINE);
 		if (__ATOMIC_OR_LONG(&sc->busy, 1) != 0)

@@ -32,6 +32,10 @@
 	X(SCSI_SRB, "SRB length=%u status=%x bytes=%u") \
 	X(SCSI_SENSE, "sense key=%x asc=%x ascq=%x") \
 	X(SCSI_DONE, "SCSI done error=%u reads=%u dvd-pvd=%u") \
+	X(NATIVE_SLOT, "native slot=%u accepted=%u size=%u") \
+	X(NATIVE_DISK, "native disk=%u type=%u sector=%u") \
+	X(NATIVE_FLAGS, "native offline=%u locked=%u available=%u") \
+	X(NATIVE_SCAN, "native sampled=%u slots=%u bound=%u") \
 	X(STORAGE_DETACH, "storage detach=%u open=%u gpadl=%u") \
 	X(DRAIN, "unload drained=%u") \
 	X(UNLOAD, "unload error=%u status=%x ack=%u") \

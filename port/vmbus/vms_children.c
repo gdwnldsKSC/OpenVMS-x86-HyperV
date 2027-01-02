@@ -151,9 +151,10 @@ boot_status(unsigned lun, unsigned op, int error, const struct storvsc_result *r
 }
 
 static int
-boot_lun(struct storvsc_softc *stor, struct storvsc_io *io, unsigned lun,
+boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
     unsigned *reads, bool *found_pvd)
 {
+	struct storvsc_softc *stor = &children->storage;
 	struct storvsc_lun dev = { 0 };
 	unsigned lba, attempt;
 	bool dvd, pvd;
@@ -203,6 +204,16 @@ boot_lun(struct storvsc_softc *stor, struct storvsc_io *io, unsigned lun,
 		(*reads)++;
 	if (pvd)
 		*found_pvd = true;
+	/* Keep the physical LUN number. Never renumber sparse or unsupported
+	 * addresses to fit the configured units. Discard the inquiry strings. */
+	if (!error && lun < HV_BOOT_SLOTS && (!dvd || pvd)) {
+		struct storvsc_lun *sample = &children->sampled[lun];
+
+		sample->lun = lun;
+		sample->type = dev.type;
+		sample->block_size = dev.block_size;
+		sample->blocks = dev.blocks;
+	}
 	return (error);
 }
 
@@ -242,7 +253,7 @@ vms_boot_scsi(struct vms_children *children)
 		if (!(mask & ((uint64_t)1 << lun)))
 			continue;
 		tried++;
-		error = boot_lun(stor, &io, lun, &reads, &pvd);
+		error = boot_lun(children, &io, lun, &reads, &pvd);
 		if (boot_stopped(stor, error))
 			goto done;
 		if (error && !first && !(fallback && error == ENXIO))

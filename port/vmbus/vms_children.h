@@ -8,6 +8,11 @@
 #include "vmbus_transport.h"
 #include "storvsc.h"
 
+#ifdef HV_BOOT_CONTACT
+/* The diagnostic configuration reserves HVA1 and HVA2 after HVA0. */
+#define HV_BOOT_SLOTS 2
+#endif
+
 /* One resident inventory and one active primary on the VP 0 transport.
  * attached is published only after the storage protocol is negotiated. */
 struct vms_children {
@@ -16,6 +21,7 @@ struct vms_children {
 	struct hyperv_dma rings;
 #ifdef HV_BOOT_CONTACT
 	struct hyperv_dma probe;	/* Owned until confirmed channel teardown. */
+	struct storvsc_lun sampled[HV_BOOT_SLOTS];	/* Geometry only, no DMA pointers. */
 #endif
 	struct storvsc_softc storage;
 	const struct vmbus_child *attached;

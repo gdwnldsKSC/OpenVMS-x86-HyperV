@@ -23,7 +23,7 @@ int vmbus_platform_stop(struct vmbus_platform *);
 
 #ifdef HV_BOOT_CONTACT
 struct vms_children;
-/* CONTACT build only. Probe storage without publishing disk units.
+/* CONTACT build only. Return geometry for offline units after teardown.
  * Keep all live mappings resident on an unconfirmed teardown. */
 int vmbus_boot_contact(struct vmbus_platform *, struct vmbus_transport *,
     struct vmbus_softc *, struct vms_children *, uint64_t, uint64_t, unsigned);

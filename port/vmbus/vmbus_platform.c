@@ -36,6 +36,7 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 	if (error)
 		return (error);
 
+	memset(children->sampled, 0, sizeof(children->sampled));
 	p->transport = t;
 	error = hypercall_page_setup(&p->hc, va, gpa, HV_CONTACT_ID);
 	if (!error && (!p->hc.hc_id_owned || p->hc.hc_borrowed))
@@ -57,7 +58,7 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 		if (!error) {
 			struct vmbus_channel *chan = &children->channel;
 
-			/* The one-shot probe never enters native disk publication. */
+			/* Defer all native unit changes until after this exchange. */
 			error = vms_children_attach(children, t);
 			HV_TRACE(STORAGE_OPEN, chan->ch_opened, chan->ch_bufring_gpadl != 0, error);
 			if (!error && children->attached != NULL)
@@ -78,6 +79,8 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 	}
 	restore = t->owner ? EISCONN : vmbus_platform_stop(p);
 	HV_TRACE(RESTORE, restore, p->transport != NULL, hv_boot_irqs);
+	if (error || restore)
+		memset(children->sampled, 0, sizeof(children->sampled));
 	return (restore ? EISCONN : error);
 }
 #endif

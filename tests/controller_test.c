@@ -6,6 +6,9 @@
  * physical mappings, MSRs or host traffic. Run once for each vector path. */
 #include "vms_disk.h"
 #include "disk_test.h"
+#ifdef HV_BOOT_CONTACT
+#include "vms_children.h"
+#endif
 #include <devdef.h>
 #include <adpdef.h>
 #include <busdef.h>
@@ -62,6 +65,11 @@ void test_qio(struct hv_unit *, unsigned *, bool);
 static unsigned probe_reads, mappings, probes;
 static bool preflight, fail_dma, fail_map;
 void test_diag_qio(struct hv_unit *);
+#endif
+#ifdef HV_BOOT_CONTACT
+volatile unsigned int SMP$GL_ACTIVE_CPUS = 1;
+static unsigned contacts, releases;
+static bool contact_error, release_error, retained;
 #endif
 void test_flush_loss(struct hv_unit *);
 void test_recovery(struct hv_unit *);
@@ -204,10 +212,54 @@ vmbus_synic_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
 }
 #endif
 
+#ifdef HV_BOOT_CONTACT
+uint32_t
+HV_VMBUS_CPUID(uint32_t leaf, uint32_t reg)
+{
+	CHECK(leaf == CPUID_LEAF_HV_FEATURES && !reg);
+	return (HV_REF_COUNT_AVAILABLE);
+}
+
+/* The separate contact test checks the wire exchange. Here the controller
+ * receives two complete samples while the executive supplies real UCBs. */
+int
+vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
+    struct vmbus_softc *bus, struct vms_children *children, uint64_t va,
+    uint64_t gpa, unsigned cpus)
+{
+	struct storvsc_lun *sample = children->sampled;
+
+	CHECK(preflight && !contacts++ && !vp && cpus == 1);
+	CHECK(va == 0x2000 && gpa == 0x4000 && t->msg.vaddr == t && t->polls == 32768);
+	CHECK(!t->owner && !p->transport && !bus->arg && !t->intr && !t->hypercall);
+	CHECK(((UCB *)&slots[1])->ucb$b_devclass == DC$_MISC && !hv_qio_ready());
+	sample[0].lun = 0;
+	sample[0].block_size = 512;
+	sample[0].blocks = 0x100001234ULL;
+	sample[1].lun = 1;
+	sample[1].type = 5;
+	sample[1].block_size = 2048;
+	sample[1].blocks = 1024;
+	/* Even valid data must remain unpublished if a later step fails. */
+	if (retained) {
+		p->transport = t;
+		t->owner = bus;
+		return (EISCONN);
+	}
+	return (contact_error ? EIO : 0);
+}
+#endif
+
 int
 vmbus_dma_free(struct vmbus_transport *t)
 {
 	CHECK(t->owner == NULL && t->msg.vaddr && stops == starts);
+#ifdef HV_BOOT_CONTACT
+	CHECK(!retained && !releases++ && contacts == 1);
+	CHECK(((UCB *)&slots[1])->ucb$b_devclass == DC$_MISC && !slots[1].disk.ucb$q_maxblock_64);
+	if (release_error)
+		return (EIO);
+#endif
 	memset(t, 0, sizeof(*t));
 	frees++;
 	return (0);
@@ -246,19 +298,148 @@ vmbus_platform_stop(struct vmbus_platform *p)
 	return (0);
 }
 
-static void
-register_disk(unsigned n)
+static UCB *
+make_disk(struct hv_unit *disk, unsigned n)
 {
-	UCB *u = (UCB *)&slots[n];
+	UCB *u = (UCB *)disk;
 
 	u->ucb$w_unit = n;
-	u->ucb$w_size = sizeof(slots[n]);
+	u->ucb$w_size = sizeof(*disk);
 	u->ucb$l_ddb = &ddb;
 	u->ucb$l_crb = &crb;
 	driver$dpt.dpt$ps_init_pd(&crb, &ddb, &idb, NULL, u);
 	CHECK(u->ucb$b_devclass == DC$_MISC && !u->ucb$v_online);
+	CHECK(u->ucb$b_flck == SPL$C_IOLOCK8);
+	return (u);
+}
+
+static void
+register_disk(unsigned n)
+{
+	UCB *u = make_disk(&slots[n], n);
+
 	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, u) & 1);
 }
+
+#ifdef HV_BOOT_CONTACT
+static void
+check_snapshot(unsigned n, bool bound)
+{
+	struct hv_unit *disk = &slots[n];
+	UCB *u = (UCB *)disk;
+	const struct storvsc_lun *dev = disk->lun;
+
+	CHECK(u->ucb$w_unit == n && u->ucb$l_crb == &crb && u->ucb$l_ddb == &ddb);
+	CHECK(!u->ucb$v_online && !u->ucb$v_valid && !hv_qio_ready());
+	CHECK(!(u->ucb$l_devchar & (DEV$M_MNT | DEV$M_AVL | DEV$M_ODV)));
+	CHECK(!hv_qio_target(u) && !pending);
+	if (!bound) {
+		CHECK(u->ucb$b_devclass == DC$_MISC && !dev && !disk->disk.ucb$q_maxblock_64);
+		return;
+	}
+	CHECK(u->ucb$b_devclass == DC$_DISK && u->ucb$b_devtype == DT$_GENERIC_DK);
+	CHECK((u->ucb$l_devchar & DEV$M_SWL) && u->ucb$w_devbufsiz == 512);
+	CHECK(dev && dev->lun == n - 1 && !dev->target_id && !dev->path_id && !dev->port);
+	CHECK(dev->type == (n == 1 ? 0 : 5) && dev->block_size == (n == 1 ? 512 : 2048));
+	CHECK(disk->disk.ucb$q_maxblock_64 == (n == 1 ? 0x100001234ULL : 4096));
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, u) & 1);
+	CHECK(disk->lun == dev && !u->ucb$v_online && !hv_qio_target(u));
+}
+
+static void
+test_contact_units(VEC *vec)
+{
+	static CRB foreign;
+	static IDB other;
+	static struct hv_unit duplicate;
+	UCB *test;
+	UCB *early = (UCB *)&slots[1];
+	bool retry = getenv("HV_TEST_RETRY_UNIT") != NULL;
+	bool bound;
+
+	preflight = true;
+	contact_error = getenv("HV_TEST_CONTACT_ERROR") != NULL;
+	release_error = getenv("HV_TEST_RELEASE_ERROR") != NULL;
+	retained = getenv("HV_TEST_RETAINED") != NULL;
+	bound = !contact_error && !release_error && !retained;
+
+	/* Measured XBUS route. No physical interrupt or vector may be taken. */
+	bae->busarray$l_gsin = 5;
+	bae->busarray$ps_ioapic = (void *)&adapter;
+	bae->busarray$l_ivec = 0xde;
+	bae->busarray$l_scb_offset = 0x15e0;
+	idb.idb$l_vector = -1;
+	bae->busarray$ps_crb = &foreign;
+	CHECK(!(hv_ctrlinit(&idb, &ddb, &crb) & 1));
+	bae->busarray$ps_crb = NULL;
+	CHECK(driver$ddt.ddt$ps_ctrlinit_2(&idb, &ddb, &crb) & 1);
+	CHECK(!queued && !requests && !hv_qio_ready());
+
+	test = make_disk(&duplicate, 1);
+	other = idb;
+	CHECK(!(hv_unitinit(&other, test) & 1));
+	test->ucb$l_crb = &foreign;
+	CHECK(!(hv_unitinit(&idb, test) & 1));
+	test->ucb$l_crb = &crb;
+	test->ucb$l_ddb = NULL;
+	CHECK(!(hv_unitinit(&idb, test) & 1));
+	test->ucb$l_ddb = &ddb;
+	test->ucb$w_size--;
+	CHECK(!(hv_unitinit(&idb, test) & 1));
+	test->ucb$w_size++;
+	test->ucb$l_devchar |= DEV$M_MNT;
+	CHECK(!(hv_unitinit(&idb, test) & 1));
+	test->ucb$l_devchar &= ~DEV$M_MNT;
+	test->ucb$b_flck = 0;
+	CHECK(!(hv_unitinit(&idb, test) & 1));
+	test->ucb$b_flck = SPL$C_IOLOCK8;
+	CHECK(!(hv_unitinit(&idb, make_disk(&slots[3], 3)) & 1));
+	CHECK(!(hv_unitinit(&idb, make_disk(&slots[HV_DISKS], HV_DISKS)) & 1));
+
+	/* HVA1 arrives before the probe. A second UCB must never replace it. */
+	register_disk(1);
+	CHECK(!(hv_unitinit(&idb, test) & 1));
+	CHECK(hv_unitinit(&idb, (UCB *)&slots[1]) & 1);
+	check_snapshot(1, false);
+	CHECK(!queued && !contacts);
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1);
+	CHECK(queued == 1 && !contacts);
+	if (retry)
+		early->ucb$v_tim = 1;
+	run_fork();
+	CHECK(contacts == 1 && allocations == 1 && mappings == 1 && probes == 1);
+	CHECK(releases == !retained && frees == (!retained && !release_error));
+	if (retry) {
+		check_snapshot(1, false);
+		CHECK(!(hv_unitinit(&idb, early) & 1));
+		early->ucb$v_tim = 0;
+		CHECK(hv_unitinit(&idb, early) & 1);
+		CHECK(contacts == 1);
+	}
+	check_snapshot(1, bound);
+	/* HVA2 arrives after release. Only a successful scan can describe it. */
+	register_disk(2);
+	check_snapshot(2, bound);
+	CHECK(!(hv_unitinit(&idb, test) & 1) && !duplicate.lun);
+	CHECK(hv_unitinit(&idb, &unit) & 1);
+	CHECK(!pending && queued == 1 && !starts && !requests && !unit.ucb$v_online);
+	CHECK(!idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd && !vec->vec$ps_isr_code);
+	CHECK(!bae->busarray$ps_crb && !bae->busarray$v_int_enabled);
+	CHECK(bae->busarray$l_ivec == 0xde && bae->busarray$l_scb_offset == 0x15e0);
+	CHECK((uint32_t)idb.idb$l_vector == UINT32_MAX && !hv_qio_ready());
+	if (retry)
+		puts("PASS  delayed unit retry binds the original sample without a new probe");
+	else if (bound)
+		puts("PASS  NOVECTOR early disk and late DVD geometry, offline and write locked");
+	else if (retained)
+		puts("PASS  retained transport prevents unit publication and reuse");
+	else if (release_error)
+		puts("PASS  failed page release prevents unit publication");
+	else
+		puts("PASS  failed contact prevents unit publication after cleanup");
+}
+#endif
 
 static void
 check_disks(void)
@@ -702,12 +883,17 @@ test_retry_limit(void)
 int
 main(void)
 {
+#ifdef HV_BOOT_CONTACT
+	bool discover = false;
+#else
 	bool cache_loss = getenv("HV_TEST_CACHE_LOSS") != NULL;
 	bool sense_loss = getenv("HV_TEST_SENSE_LOSS") != NULL;
 	bool recovery = getenv("HV_TEST_RECOVERY") != NULL;
 	bool discover = recovery || cache_loss || sense_loss || getenv("HV_TEST_DISCOVER") != NULL;
+#endif
 	VEC *vec = (VEC *)&crb.crb$l_intd[0];
 	int status;
+#ifndef HV_BOOT_CONTACT
 	unsigned n;
 
 	hotplug = getenv("HV_TEST_HOTPLUG") != NULL;
@@ -715,6 +901,7 @@ main(void)
 		discover = true;
 	if (!discover)
 		test_vmbus_children();
+#endif
 	status = driver$init_tables();
 	if (!(status & 1))
 		fprintf(stderr, "Table initialization status %08x\n", status);
@@ -743,6 +930,10 @@ main(void)
 	array.busarray$l_bus_node_cnt = 1;
 	bae = (BUSARRAYENTRY *)array.busarray$q_entry_list;
 	memcpy(&bae->busarray$q_hw_id, "MSFT1000", 8);
+#ifdef HV_BOOT_CONTACT
+	CHECK(!discover);
+	hyperv = true;
+#else
 	CHECK(hv_discover(bae) == ENXIO);
 	hyperv = true;
 	bae->busarray$q_hw_id ^= 1;
@@ -759,6 +950,7 @@ main(void)
 		bae->busarray$l_scb_offset = HWSCB$Q_IO_INTERRUPT_BASE + 0x91 * DIDT$K_SIZE;
 	}
 	bae->busarray$ps_crb = &crb;
+#endif
 	crb.crb$w_size = sizeof(crb);
 	idb.idb$w_size = sizeof(idb);
 	idb.idb$ps_adp = &adapter;
@@ -771,6 +963,10 @@ main(void)
 
 #define CTRL() (driver$ddt.ddt$ps_ctrlinit_2(&idb, &ddb, &crb) & 1)
 #define UNIT() (driver$ddt.ddt$ps_unitinit_2(&idb, &unit) & 1)
+#ifdef HV_BOOT_CONTACT
+	test_contact_units(vec);
+	return (EXIT_SUCCESS);
+#else
 	CHECK(!UNIT());
 #ifdef HV_BOOT_DIAG
 	/* HVD4 retained the physical BAE assignment but supplied an all-ones
@@ -1063,4 +1259,5 @@ main(void)
 	    discover ? "preallocated" : "XBUS-assigned");
 	return (EXIT_SUCCESS);
 #endif
+#endif /* HV_BOOT_CONTACT */
 }
