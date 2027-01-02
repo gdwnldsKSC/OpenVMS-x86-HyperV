@@ -331,13 +331,33 @@ set_volume(struct hv_unit *unit, unsigned function)
 }
 
 #ifdef HV_BOOT_CONTACT
-/* Drive the real FDT, START and CPU fork for both executive disk units.
- * Only one native sector per device is admitted by this diagnostic. */
+/* The simulated contact must receive the exact logical range of the
+ * current IRP, including offsets within a native DVD sector. */
+void
+check_contact_read(unsigned lun, uint64_t lbn, unsigned length)
+{
+	CHECK(q.locked && !q.writing && !q.copies && !q.completions);
+	CHECK(q.ucb->ucb$l_irp == &q.irp && q.ucb->ucb$w_unit == lun + 1);
+	CHECK(q.irp.irp$q_segvbn == lbn && q.irp.irp$l_bcnt == length);
+}
+
+/* Drive the real FDT, START and CPU fork for both executive disk units. */
 void
 test_contact_qio(struct hv_unit *units, const unsigned *contacts, bool fail)
 {
+	static const struct {
+		unsigned unit;
+		uint64_t lbn;
+		unsigned bytes;
+	} ranges[] = {
+		{ 1, 0, 512 }, { 1, 1, 1024 }, { 1, 17, 4096 },
+		{ 1, UINT32_MAX, 512 },	/* last READ(10) sector */
+		{ 2, 64, 2048 }, { 2, 67, 1024 },	/* cross a DVD sector boundary */
+		{ 2, 65, 3584 },	/* offset plus length exactly one page */
+		{ 2, 4088, 4096 }, { 2, 4095, 512 }
+	};
 	struct hv_disks *set = hv_qio_target((UCB *)&units[1]);
-	unsigned n;
+	unsigned n, i, expected = 1;
 
 	CHECK(set && set->cpu == vms_test_cpu() && set->enabled && !set->storage);
 	CHECK(hv_qio_target((UCB *)&units[2]) == set && hv_qio_ready());
@@ -358,11 +378,24 @@ test_contact_qio(struct hv_unit *units, const unsigned *contacts, bool fail)
 		verify(SS$_VOLINV, 0, 0, 0);
 		set_volume(dev, IO$_PACKACK);
 		reject(dev, IO$_READPBLK, bytes, 0, SS$_ILLIOFUNC);
+		reject(dev, IO$_READLBLK | IO$M_INHRETRY, bytes, lbn, SS$_ILLIOFUNC);
 		reject(dev, IO$_WRITELBLK, bytes, lbn, SS$_WRITLCK);
 		reject(dev, IO$_WRITEPBLK, bytes, 0, SS$_WRITLCK);
 		reject(dev, IO$_FLUSH, 0, 0, SS$_WRITLCK);
-		reject(dev, IO$_READLBLK, bytes, n == 1 ? 1 : 16, SS$_BADPARAM);
-		reject(dev, IO$_READLBLK, n == 1 ? 1024 : 512, lbn, SS$_BADPARAM);
+		reject(dev, IO$_READLBLK, 0, lbn, SS$_BADPARAM);
+		reject(dev, IO$_READLBLK, 513, lbn, SS$_BADPARAM);
+		reject(dev, IO$_READLBLK, 4608, lbn, SS$_BADPARAM);
+		reject(dev, IO$_READLBLK, 0x100000200ULL, lbn, SS$_BADPARAM);
+		if (n == 1) {
+			/* Both requests fit the disk but exceed READ(10). */
+			reject(dev, IO$_READLBLK, 512, 0x100000000ULL, SS$_IVADDR);
+			reject(dev, IO$_READLBLK, 1024, UINT32_MAX, SS$_IVADDR);
+		} else {
+			reject(dev, IO$_READLBLK, 4096, 65, SS$_BADPARAM);
+			reject(dev, IO$_READLBLK, 3072, 67, SS$_BADPARAM);
+			reject(dev, IO$_READLBLK, 512, 4096, SS$_IVADDR);
+			reject(dev, IO$_READLBLK, 1024, 4095, SS$_IVADDR);
+		}
 		prepare(dev, IO$_READLBLK, bytes, lbn);
 		q.irp.irp$q_qio_p4 = HV_QIO_FUA;
 		issue();
@@ -376,26 +409,32 @@ test_contact_qio(struct hv_unit *units, const unsigned *contacts, bool fail)
 		u->ucb$v_cancel = 0;
 		verify(SS$_CANCEL, 0, 0, 0);
 
-		prepare(dev, IO$_READLBLK, bytes, lbn);
-		issue();
-		CHECK(q.locks == 1 && q.starts == 1 && *contacts == n);
-		service();
-		CHECK(*contacts == n + 1);
-		if (fail) {
-			verify(SS$_DRVERR, 0, 0, 0);
-			CHECK(!set->enabled && !hv_qio_ready());
-			reject(&units[1], IO$_READLBLK, 512, 0, SS$_DEVOFFLINE);
-			reject(&units[2], IO$_READLBLK, 2048, 64, SS$_DEVOFFLINE);
-			CHECK(*contacts == n + 1);
-			puts("PASS  failed read contact or cleanup blocks both units without a copy");
-			return;
+		for (i = 0; i < sizeof(ranges) / sizeof(ranges[0]); ++i) {
+			if (ranges[i].unit != n)
+				continue;
+			prepare(dev, IO$_READLBLK, ranges[i].bytes, ranges[i].lbn);
+			issue();
+			CHECK(q.locks == 1 && q.starts == 1 && *contacts == expected);
+			service();
+			expected++;
+			CHECK(*contacts == expected);
+			if (fail) {
+				verify(SS$_DRVERR, 0, 0, 0);
+				CHECK(!set->enabled && !hv_qio_ready());
+				reject(&units[1], IO$_READLBLK, 512, 0, SS$_DEVOFFLINE);
+				reject(&units[2], IO$_READLBLK, 2048, 64, SS$_DEVOFFLINE);
+				CHECK(*contacts == expected);
+				puts("PASS  failed read contact or cleanup blocks both units without a copy");
+				return;
+			}
+			verify(SS$_NORMAL, ranges[i].bytes, ranges[i].lbn, 0);
+			CHECK(u->ucb$v_valid && hv_qio_ready());
 		}
-		verify(SS$_NORMAL, bytes, lbn, 0);
-		CHECK(u->ucb$v_valid && hv_qio_ready());
 		set_volume(dev, IO$_AVAILABLE);
-		CHECK(*contacts == n + 1 && hv_qio_target(u) == set);
+		CHECK(*contacts == expected && hv_qio_target(u) == set);
 	}
-	puts("PASS  local PACKACK and AVAILABLE, disk LBN 0 and DVD LBN 64 after teardown");
+	CHECK(*contacts == 1 + sizeof(ranges) / sizeof(ranges[0]));
+	puts("PASS  local PACKACK and AVAILABLE, disk and DVD reads through page and READ(10) limits");
 }
 #endif
 

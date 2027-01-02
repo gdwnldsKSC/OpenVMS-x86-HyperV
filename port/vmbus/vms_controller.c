@@ -276,7 +276,7 @@ hv_boot_clear_block(void)
 /* Serialized by the same IOLOCK8 as the preflight and QIO forks. Keep
  * GPADL and transaction IDs across exchanges, never a live DMA mapping. */
 int
-hv_boot_read_block(struct hv_unit *unit, unsigned bytes, uint8_t **data)
+hv_boot_read_block(struct hv_unit *unit, uint64_t lbn, unsigned bytes, uint8_t **data)
 {
 	struct hv_controller *sc = &hv_controller;
 	struct hv_boot_read *read = &sc->children.read;
@@ -288,6 +288,8 @@ hv_boot_read_block(struct hv_unit *unit, unsigned bytes, uint8_t **data)
 		return (SS$_DEVOFFLINE);
 	hv_boot_clear_block();
 	read->expected = *unit->lun;
+	read->lbn = lbn;
+	read->length = bytes;
 	sc->transport.polls = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) ?
 	    32768 : CONTACT_POLLS;
 	if (probe_exchange(sc) || read->bytes != bytes || !hv_qio_ready() ||

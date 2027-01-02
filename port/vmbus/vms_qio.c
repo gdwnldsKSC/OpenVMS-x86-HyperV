@@ -7,6 +7,7 @@
 #include "vms_disk.h"
 #ifdef HV_BOOT_CONTACT
 #include "vms_boot.h"
+#include "vms_children.h"
 #endif
 #include "hv_qio.h"
 #include <devdef.h>
@@ -112,27 +113,32 @@ check_address(UCB *ucb, const IRP *irp, uint64_t bytes, uint64_t *address)
 		return (SS$_BADPARAM);
 	if (lbn >= blocks || (bytes + VMS_BLOCK - 1) / VMS_BLOCK > blocks - lbn)
 		return (SS$_IVADDR);
+#ifdef HV_BOOT_CONTACT
+	{
+		int error = hv_boot_range(((struct hv_unit *)ucb)->lun, lbn, bytes, NULL);
+
+		if (error)
+			return (error == ERANGE ? SS$_IVADDR : SS$_BADPARAM);
+	}
+#endif
 	if (address)
 		*address = lbn;
 	return (SS$_NORMAL);
 }
 
 #ifdef HV_BOOT_CONTACT
-/* Only the two reads verified during discovery. Recheck the exact
+/* Only plain logical reads and local volume controls. Recheck the
  * operation in the fork even if a request bypassed the FDT. */
 static int
-boot_function(struct hv_unit *unit, IRP *irp, uint64_t bytes)
+boot_function(const IRP *irp)
 {
-	bool dvd = unit->lun->type == 5;
-
 	if (diag_output(irp))
 		return (SS$_WRITLCK);
 	if (irp->irp$l_func == IO$_PACKACK || irp->irp$l_func == IO$_AVAILABLE)
 		return (SS$_NORMAL);
 	if (irp->irp$l_func != IO$_READLBLK)
 		return (SS$_ILLIOFUNC);
-	if (bytes != (dvd ? 2048 : 512) || irp->irp$q_qio_p3 != (dvd ? 64 : 0) ||
-	    irp->irp$q_qio_p4 != 0)
+	if (irp->irp$q_qio_p4 != 0)
 		return (SS$_BADPARAM);
 	return (SS$_NORMAL);
 }
@@ -159,7 +165,7 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
 #ifdef HV_BOOT_CONTACT
 	HV_TRACE(QIO, ucb->ucb$w_unit, irp->irp$l_func, bytes);
-	status = boot_function((struct hv_unit *)ucb, irp, bytes);
+	status = boot_function(irp);
 	if (status != SS$_NORMAL)
 		return (exe_std$abortio(irp, pcb, ucb, status));
 #endif
@@ -395,10 +401,11 @@ boot_qio(struct hv_unit *unit, IRP *irp, int *moved)
 {
 	UCB *ucb = (UCB *)unit;
 	unsigned bytes = irp->irp$l_bcnt;
+	uint64_t lbn;
 	uint8_t *data;
 	int status;
 
-	status = boot_function(unit, irp, bytes);
+	status = boot_function(irp);
 	if (status != SS$_NORMAL)
 		return (status);
 	if (irp->irp$l_func == IO$_PACKACK) {
@@ -413,7 +420,12 @@ boot_qio(struct hv_unit *unit, IRP *irp, int *moved)
 		return (SS$_VOLINV);
 	if (!irp->irp$v_func || !irp->irp$pq_extent)
 		return (SS$_BADPARAM);
-	status = hv_boot_read_block(unit, bytes, &data);
+	status = check_address(ucb, irp, bytes, &lbn);
+	if (status != SS$_NORMAL)
+		return (status);
+	if (lbn != irp->irp$q_segvbn || bytes != irp->irp$l_obcnt || irp->irp$l_abcnt)
+		return (SS$_BADPARAM);
+	status = hv_boot_read_block(unit, lbn, bytes, &data);
 	if (status != SS$_NORMAL)
 		return (status);
 	if (ucb->ucb$v_cancel)

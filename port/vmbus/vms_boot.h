@@ -41,6 +41,7 @@
 	X(NATIVE_FLAGS, "native offline=%u locked=%u available=%u") \
 	X(NATIVE_SCAN, "native sampled=%u slots=%u bound=%u") \
 	X(QIO, "QIO unit=%u func=%x bytes=%u") \
+	X(RANGE, "range unit=%u blocks=%u skip=%u") \
 	X(START_IO, "start unit=%u func=%x bytes=%u") \
 	X(COUNTS, "counts original=%u accumulated=%u current=%u") \
 	X(QIO_DONE, "QIO status=%x moved=%u unit=%u") \

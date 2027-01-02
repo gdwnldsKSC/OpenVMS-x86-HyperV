@@ -150,6 +150,35 @@ boot_status(unsigned lun, unsigned op, int error, const struct storvsc_result *r
 	return (key == 6);
 }
 
+/* Round a caller's 512-byte LBN range out to whole native sectors.
+ * The diagnostic has exactly one DMA page and sends one READ(10). */
+int
+hv_boot_range(const struct storvsc_lun *dev, uint64_t lbn, unsigned length,
+    struct hv_boot_range *range)
+{
+	unsigned size = dev->block_size, ratio, skip, blocks;
+	uint64_t first;
+
+	if ((size != 512 && size != 2048 && size != 4096) ||
+	    !length || length > VMBUS_PAGE_SIZE || length % 512)
+		return (EINVAL);
+	ratio = size / 512;
+	first = lbn / ratio;
+	skip = (lbn % ratio) * 512;
+	if (length > VMBUS_PAGE_SIZE - skip)
+		return (EINVAL);
+	blocks = (skip + length + size - 1) / size;
+	if (first >= dev->blocks || blocks > dev->blocks - first ||
+	    first > UINT32_MAX || blocks - 1 > UINT32_MAX - first)
+		return (ERANGE);
+	if (range) {
+		range->lba = first;
+		range->blocks = blocks;
+		range->skip = skip;
+	}
+	return (0);
+}
+
 static int
 boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
     unsigned *reads, bool *found_pvd, bool *partial)
@@ -158,8 +187,9 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
 	struct vmbus_transport *t = children->channel.ch_vmbus->arg;
 	struct hv_boot_read *read = &children->read;
 	struct storvsc_lun dev = { 0 };
-	unsigned lba, attempt;
-	bool dvd, pvd;
+	struct hv_boot_range range = { 0, 1, 0 };
+	unsigned attempt;
+	bool dvd, check_pvd, pvd;
 	int error;
 
 	dev.lun = lun;
@@ -197,13 +227,18 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
 	if (dvd ? (dev.block_size != 2048 || dev.blocks <= 16) :
 	    (dev.block_size != 512 && dev.block_size != 4096))
 		return (EOPNOTSUPP);
-	lba = dvd ? 16 : 0;
-	io->length = dev.block_size;
+	if (read->expected.blocks) {
+		if (hv_boot_range(&dev, read->lbn, read->length, &range))
+			return (EINVAL);
+		HV_TRACE(RANGE, lun + 1, range.blocks, range.skip);
+	} else if (dvd)
+		range.lba = 16;
+	io->length = range.blocks * dev.block_size;
 	memset(io->data, 0, io->length);
-	HV_TRACE(READ, lun + 1, lba, io->length);
+	HV_TRACE(READ, lun + 1, range.lba, io->length);
 	vmbus_read_begin(t, dvd);
-	error = hv_storvsc_read_10(stor, &dev, io, lba, 1);
-	if (!error && io->result.transferred != dev.block_size)
+	error = hv_storvsc_read_10(stor, &dev, io, range.lba, range.blocks);
+	if (!error && io->result.transferred != io->length)
 		error = EIO;
 	/* Only a local optical wait expiry after the disk's full transfer
 	 * qualifies. A host error or topology notification invalidates it. */
@@ -212,15 +247,16 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
 		*partial = true;
 	if (error)
 		boot_status(lun, READ_10, error, &io->result);
-	pvd = !error && dvd && io->result.transferred == 2048 &&
-	    io->data[0] == 1 && !memcmp(io->data + 1, "CD001", 5) && io->data[6] == 1;
+	check_pvd = dvd && range.lba <= 16 && 16 - range.lba < range.blocks;
+	pvd = !error && check_pvd &&
+	    !memcmp(io->data + (16 - range.lba) * dev.block_size, "\001CD001\001", 7);
 	HV_TRACE(RESULT, error, io->result.transferred, pvd);
 	if (read->expected.blocks) {
-		if (error || (dvd && !pvd) || stor->hs_rescan)
+		if (error || (check_pvd && !pvd) || stor->hs_rescan)
 			return (error ? error : EIO);
 		/* Stage only the requested bytes before the GPADL is released. */
-		read->bytes = dvd ? 2048 : 512;
-		memcpy(read->data, io->data, read->bytes);
+		memcpy(read->data, io->data + range.skip, read->length);
+		read->bytes = read->length;
 		return (0);
 	}
 	if (!error)

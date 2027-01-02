@@ -72,6 +72,7 @@ static unsigned contacts, releases;
 static bool contact_error, release_error, retained, short_read;
 static bool partial;
 void test_contact_qio(struct hv_unit *, const unsigned *, bool);
+void check_contact_read(unsigned, uint64_t, unsigned);
 
 void
 check_contact_copy(void)
@@ -258,18 +259,22 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 		}
 	} else {
 		const struct storvsc_lun *dev = &read->expected;
-		unsigned i, lbn = dev->lun ? 64 : 0;
+		unsigned i;
 
-		CHECK(contacts <= 3 && dev->lun == contacts - 2);
+		CHECK(dev->lun < HV_BOOT_SLOTS);
+		if (partial)
+			CHECK(contacts == 2 && !dev->lun && !read->lbn && read->length == 512);
+		else
+			check_contact_read(dev->lun, read->lbn, read->length);
 		CHECK(!dev->port && !dev->target_id && !dev->path_id);
 		CHECK(dev->type == (dev->lun ? 5 : 0));
 		CHECK(dev->blocks == (dev->lun ? 1024 : 0x100001234ULL));
 		CHECK(dev->block_size == (dev->lun ? 2048 : 512));
 		CHECK(((UCB *)&slots[1 + dev->lun])->ucb$v_valid);
-		CHECK(!read->bytes);
-		read->bytes = dev->block_size - short_read;
+		CHECK(!read->bytes && read->length && read->length <= sizeof(read->data));
+		read->bytes = read->length - short_read;
 		for (i = 0; i < read->bytes; ++i)
-			read->data[i] = (uint8_t)(dev->lun * 13 + lbn + (i >> 9) + i);
+			read->data[i] = (uint8_t)(dev->lun * 13 + read->lbn + (i >> 9) + i);
 	}
 	/* Neither geometry nor data may escape if the contact fails. */
 	if (retained) {
@@ -404,7 +409,7 @@ check_partial(bool bound)
 	CHECK(!set->slot[1].present && !set->slot[1].lun.blocks);
 	/* Model the local PACKACK and exercise the same read as the QIO fork. */
 	u->ucb$v_valid = 1;
-	CHECK(hv_boot_read_block(disk, 512, &data) == SS$_NORMAL && data);
+	CHECK(hv_boot_read_block(disk, 0, 512, &data) == SS$_NORMAL && data);
 	CHECK(contacts == 2 && frees == 2 && releases == 2);
 	for (i = 0; i < 512; ++i)
 		CHECK(data[i] == (uint8_t)i);

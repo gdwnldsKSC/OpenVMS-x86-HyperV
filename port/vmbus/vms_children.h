@@ -12,12 +12,21 @@
 /* The diagnostic configuration reserves HVA1 and HVA2 after HVA0. */
 #define HV_BOOT_SLOTS 2
 
+struct hv_boot_range {
+	uint32_t lba;
+	unsigned blocks, skip;
+};
+
+int hv_boot_range(const struct storvsc_lun *, uint64_t, unsigned, struct hv_boot_range *);
+
 /* The serialized VP 0 fork owns this result. No DMA address, IRP or
  * caller pointer survives a diagnostic exchange. */
 struct hv_boot_read {
 	struct storvsc_lun expected;	/* Nonzero blocks select a targeted read. */
+	uint64_t lbn;			/* OpenVMS logical blocks of 512 bytes. */
+	unsigned length;		/* Bytes requested by the caller. */
 	uint8_t data[VMBUS_PAGE_SIZE];
-	unsigned bytes;
+	unsigned bytes;			/* Bytes staged after a complete READ(10). */
 };
 #endif
 

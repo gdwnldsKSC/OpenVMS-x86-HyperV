@@ -52,7 +52,7 @@ def check_markers(image):
     version = dvd.validate_driver(image)
     generation = int(version[3:])
     for other in (b"HVD1", b"HVD3", b"HVD4", b"HVD5", b"HVD6", b"HVD7",
-                  b"HVD8", b"HVD9", b"HVD10", b"HVD11", b"HVD12", b"HVD13", b"HVD14"):
+                  b"HVD8", b"HVD9", b"HVD10", b"HVD11", b"HVD12", b"HVD13", b"HVD14", b"HVD15"):
         if other != version:
             rejected(dvd.validate_driver, relabel(image, version, other, count=1))
             rejected(dvd.validate_driver, relabel(image, version, other))
@@ -85,6 +85,8 @@ def check_markers(image):
         markers += [b" data wait error=%u polls=%u elapsed_us=%u"]
     if generation >= 14:
         markers += [b" start unit=%u func=%x bytes=%u"]
+    if generation >= 15:
+        markers += [b" range unit=%u blocks=%u skip=%u"]
     for mark in markers:
         text = version+mark
         rejected(dvd.validate_driver, image.replace(text, b" " * len(text)))
@@ -112,7 +114,7 @@ def test(source, driver, output, embedded=False, qio_test=None):
         lines = records(new, *cfg)
         dvd.require(lines[:-8] == records(old, *cfg) and
                     sum(dvd.NAME in row for row in lines) == 1, "Bad configuration merge")
-        if version in (b"HVD11", b"HVD12", b"HVD13", b"HVD14"):
+        if version in (b"HVD11", b"HVD12", b"HVD13", b"HVD14", b"HVD15"):
             expected = [b"units = 3", b"flags = NOVECTOR"]
         elif version in (b"HVD4", b"HVD5", b"HVD6", b"HVD7", b"HVD8", b"HVD9", b"HVD10"):
             expected = [b"units = 1", b"flags = NOVECTOR"]
@@ -146,6 +148,8 @@ def test(source, driver, output, embedded=False, qio_test=None):
             banner = b'$ write sys$output "HVD13 starting XBUS autoconfiguration (timed QIO test)"'
         elif version == b"HVD14":
             banner = b'$ write sys$output "HVD14 starting XBUS autoconfiguration (QIO completion test)"'
+        elif version == b"HVD15":
+            banner = b'$ write sys$output "HVD15 starting XBUS autoconfiguration (read range test)"'
         dvd.require(lines.pop(278) == dvd.SELECT and lines.pop(273) == banner and
                     lines == records(old, *startup), "Startup records lost or reordered")
         print("PASS  original configuration and startup records preserved in order")
@@ -162,18 +166,26 @@ def test(source, driver, output, embedded=False, qio_test=None):
         print("PASS  platform aliases and variant-specific startup banner")
 
         files = [(dvd.INNER, dvd.NAME, image), (dvd.OUTER, dvd.NAME, image)]
-        if version in (b"HVD12", b"HVD13", b"HVD14"):
+        if version in (b"HVD12", b"HVD13", b"HVD14", b"HVD15"):
             rejected(dvd.plan, old, image, embedded=True)
             rejected(dvd.validate_qio, image)
             rejected(dvd.validate_driver, program)
             rejected(dvd.validate_qio, program[:-512])
             rejected(dvd.validate_qio, program.replace(version+b" QIO_HV_CHECK", b"HVD11 QIO_HV_CHECK"))
             rejected(dvd.validate_qio, program.replace(b"QIO_HV_CHECK", b"QIO_HV_WRONG"))
-            # Keep the program valid on its own to isolate the pairing check.
-            for other in (b"HVD12", b"HVD13", b"HVD14"):
+            if version == b"HVD15":
+                for mark in (b" QIO_HV_CHECK disk=%d dvd=%d", b" HVA%u READLBLK lbn=%u bytes=%u",
+                             b" HVA%u matched=%d/%d", b" HVA2 dvd-pvd=%d boot-record=%d"):
+                    text = version+mark
+                    rejected(dvd.validate_qio, program.replace(text, text[:-1]+b"x"))
+            # HVD15 has distinct range checks. Earlier versions share a format.
+            for other in (b"HVD12", b"HVD13", b"HVD14", b"HVD15"):
                 if other != version:
                     mismatched = program.replace(version+b" ", other+b" ")
-                    dvd.require(dvd.validate_qio(mismatched) == other, "Bad QIO version mutation")
+                    if b"HVD15" in (version, other):
+                        rejected(dvd.validate_qio, mismatched)
+                    else:
+                        dvd.require(dvd.validate_qio(mismatched) == other, "Bad QIO version mutation")
                     rejected(dvd.plan, old, image, embedded=True, qio_test=mismatched)
             # Check the exact insertion on the outer SYSEXE page, including
             # the original records on both sides and all their version lists.
@@ -210,6 +222,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "driver", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--embedded", action="store_true", help="Check an HVD2 through HVD14 image")
-    parser.add_argument("--qio-test", type=Path, help="Matching QIO_HV_CHECK.EXE for HVD12 through HVD14")
+    parser.add_argument("--embedded", action="store_true", help="Check an HVD2 through HVD15 image")
+    parser.add_argument("--qio-test", type=Path, help="Matching QIO_HV_CHECK.EXE for HVD12 through HVD15")
     test(**vars(parser.parse_args()))
