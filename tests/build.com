@@ -26,9 +26,10 @@ $ cc 'options' /object=[.tests]storvsc_test.obj [.tests]storvsc_test.c
 $ cc 'options' /object=[.tests]ring_test.obj [.tests]ring_test.c
 $ cc 'options' /object=[.tests]channel_test.obj [.tests]channel_test.c
 $ link/executable=[.tests]ring_test.exe -
-    [.tests]ring_test.obj,[.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+    [.tests]ring_test.obj,[.tests]vmbus_intr.obj, -
+    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]channel_test.exe -
-    [.tests]channel_test.obj,[.tests]channel_peer.obj, -
+    [.tests]channel_test.obj,[.tests]channel_peer.obj,[.tests]vmbus_intr.obj, -
     [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]dma_test.exe [.tests]dma_test.obj,[.tests]hyperv_busdma.obj
 $ link/executable=[.tests]hypercall_test.exe -
@@ -46,7 +47,7 @@ $ link/executable=[.tests]transport_test.exe -
     [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ link/executable=[.tests]storvsc_test.exe -
     [.tests]storvsc_test.obj,[.tests]channel_peer.obj,[.tests]hyperv_busdma.obj, -
-    [.tests]hv_storvsc_drv_freebsd.obj,[.tests]scsi_all.obj, -
+    [.tests]hv_storvsc_drv_freebsd.obj,[.tests]scsi_all.obj,[.tests]vmbus_intr.obj, -
     [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
 $ run [.tests]ring_test.exe
 $ run [.tests]channel_test.exe

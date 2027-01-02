@@ -190,6 +190,7 @@ struct vmbus_channel {
 #define VMBUS_CHAN_ISPRIMARY(chan)	((chan)->ch_subidx == 0)
 
 #ifdef __VMS
+void vmbus_signal(struct vmbus_channel *);
 uint32_t vmbus_event_proc(struct vmbus_softc *, struct vmbus_evtflags *);
 int vmbus_chan_msgproc_choffer(struct vmbus_softc *,
     const struct vmbus_message *, struct vmbus_channel *);

@@ -137,7 +137,8 @@ hypercall(void *arg, uint64_t code, uint64_t input)
 	for (i = length; i < 240; ++i)
 		CHECK(p[i] == 0);
 	if (host->attempts++ < host->transient) {
-		memset(p, 0xff, 240);
+		/* Force the next post to rebuild the header, payload and padding. */
+		memset(host->pages[5], 0xff, 256);
 		return 0x13;
 	}
 	switch (word(p)) {
@@ -299,6 +300,19 @@ exchange(struct transport_peer *host, unsigned monitor)
 }
 
 static void
+last_retry(struct transport_peer *host)
+{
+	struct vmbus_softc sc = { 0 };
+
+	setup(host);
+	host->transient = 19;
+	CHECK(vmbus_transport_connect(&sc, &host->t) == 0);
+	CHECK(host->attempts == 20 && host->polls == 19 && host->contacts == 1);
+	CHECK(host->t.version == host->target && host->t.owner == &sc);
+	CHECK(vmbus_transport_disconnect(&sc) == 0 && host->unloads == 1);
+}
+
+static void
 failures(struct transport_peer *host)
 {
 	struct vmbus_softc sc = { 0 };
@@ -358,6 +372,8 @@ main(void)
 	exchange(&host, 127);
 	puts("PASS  VMBus monitor triggers, event flags and ring polling");
 	puts("PASS  interruptible storage wait and queued completion priority");
+	last_retry(&host);
+	puts("PASS  VMBus rebuilds the full POST_MESSAGE on the last retry");
 	failures(&host);
 	puts("PASS  VMBus contact errors, page ownership and unload retry");
 	return EXIT_SUCCESS;

@@ -72,6 +72,7 @@ int vmbus_transport_disconnect(struct vmbus_softc *);
 int vmbus_transport_wait(void *);
 int vmbus_transport_wait_io(void *, bool (*)(void *), void *);
 #ifdef HV_BOOT_CONTACT
+#define VMBUS_REPLY_TICKS 250000ULL	/* 25 ms at 100 ns per tick */
 void vmbus_read_begin(struct vmbus_transport *, bool);
 bool vmbus_read_end(struct vmbus_transport *, int);
 #endif

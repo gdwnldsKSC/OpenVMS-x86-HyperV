@@ -40,29 +40,6 @@
 #define vmbus_chan_printf(c, ...) fprintf(stderr, __VA_ARGS__)
 #endif
 
-static __inline void
-vmbus_chan_signal(struct vmbus_channel *chan)
-{
-	struct vmbus_softc *sc = chan->ch_vmbus;
-
-	if (sc != NULL && sc->signal != NULL)
-		sc->signal(chan);
-}
-
-static __inline void
-vmbus_chan_signal_tx(struct vmbus_channel *chan)
-{
-	chan->tx_events++;
-	vmbus_chan_signal(chan);
-}
-
-static __inline void
-vmbus_chan_signal_rx(struct vmbus_channel *chan)
-{
-	chan->rx_events++;
-	vmbus_chan_signal(chan);
-}
-
 /* Reject invalid ranges before clearing the caller's memory. */
 static bool
 vmbus_valid_range(const struct vmbus_chan_br *cbr, int size)
@@ -193,10 +170,52 @@ vmbus_chan_msgprocs[VMBUS_CHANMSG_TYPE_MAX] = {
 	VMBUS_CHANMSG_PROC_WAKEUP(GPADL_DISCONNRESP)
 };
 
+#endif /* __VMS */
 /*
  * Notify host that there are data pending on our TX bufring or
  * we have put some data on the TX bufring.
  */
+#ifdef __VMS
+/* The ring indices have already been published when this callback runs.
+ * A failed notification must not invite the sender to resend the packet. */
+void
+vmbus_signal(struct vmbus_channel *chan)
+{
+	struct vmbus_transport *t = chan->ch_vmbus->arg;
+	uint32_t *evtflags = t->shared.vaddr;
+	struct vmbus_mnf *mnf2 = t->mnf2.vaddr;
+	struct hyperv_mon_param *monprm;
+	uint64_t status;
+	unsigned trigger;
+
+	chan->ch_signal_error = 0;
+	evtflags += VMBUS_PAGE_SIZE / 2 / sizeof(*evtflags);
+	vmbus_set_bits(&evtflags[chan->ch_id >> VMBUS_EVTFLAG_SHIFT],
+	    1U << (chan->ch_id & VMBUS_EVTFLAG_MASK));
+	if (chan->ch_has_mnf) {
+		trigger = chan->ch_montrig / VMBUS_MONTRIG_LEN;
+		vmbus_set_bits(&mnf2->mnf_trigs[trigger].mt_pending,
+		    1U << (chan->ch_montrig % VMBUS_MONTRIG_LEN));
+	} else {
+		monprm = t->input.vaddr;
+		memset(monprm, 0, sizeof(*monprm));
+		monprm->mp_connid = chan->ch_connid;
+		mb();
+		status = t->hypercall(t->arg, HYPERCALL_SIGNAL_EVENT, t->input.paddr);
+		if ((uint16_t)status != HYPERCALL_STATUS_SUCCESS)
+			chan->ch_signal_error = EIO;
+	}
+}
+
+static __inline void
+vmbus_chan_signal(struct vmbus_channel *chan)
+{
+	struct vmbus_softc *sc = chan->ch_vmbus;
+
+	if (sc != NULL && sc->signal != NULL)
+		sc->signal(chan);
+}
+#else
 static __inline void
 vmbus_chan_signal(const struct vmbus_channel *chan)
 {
@@ -207,11 +226,16 @@ vmbus_chan_signal(const struct vmbus_channel *chan)
 		hypercall_signal_event(pmap_kextract(
 		    (vm_offset_t)chan->ch_monprm));
 }
+#endif
 
 static __inline void
 vmbus_chan_signal_tx(struct vmbus_channel *chan)
 {
+#ifdef __VMS
+	chan->tx_events++;
+#else
 	chan->ch_txbr.txbr_intrcnt ++;
+#endif
 
 	vmbus_chan_signal(chan);
 }
@@ -219,11 +243,16 @@ vmbus_chan_signal_tx(struct vmbus_channel *chan)
 static __inline void
 vmbus_chan_signal_rx(struct vmbus_channel *chan)
 {
+#ifdef __VMS
+	chan->rx_events++;
+#else
 	chan->ch_rxbr.rxbr_intrcnt ++;
+#endif
 
 	vmbus_chan_signal(chan);
 }
 
+#ifndef __VMS
 static void
 vmbus_chan_ins_prilist(struct vmbus_softc *sc, struct vmbus_channel *chan)
 {
@@ -442,7 +471,7 @@ vmbus_chan_open(struct vmbus_channel *chan, int txbr_size, int rxbr_size,
 	}
 	return (error);
 }
-#endif /* __VMS */
+#endif /* !__VMS */
 
 int
 vmbus_chan_open_br(struct vmbus_channel *chan, const struct vmbus_chan_br *cbr,
