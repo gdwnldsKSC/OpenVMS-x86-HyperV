@@ -6,6 +6,7 @@
  */
 #include "storage_peer.h"
 #include "hyperv_busdma.h"
+#include "scsi_all.h"
 
 /* The storage service sees only the packet and its own guest frame map. */
 enum io_reply {
@@ -1353,10 +1354,43 @@ exercise(struct storvsc_softc *sc, unsigned version, unsigned queries,
 	exercise_connection(sc, version, queries, response, expected, calls, NORMAL_CLOSE);
 }
 
+/* Exercise fields wider than the transport's transfer limit. Start with
+ * dirty command buffers to catch stale reserved and control bytes. */
+static void
+check_command_buffers(void)
+{
+	static const uint8_t read10[] = {
+		0x28, 0, 0x81, 0x23, 0x45, 0x67, 0, 0xab, 0xcd, 0
+	};
+	static const uint8_t write16[] = {
+		0x8a, 8, 0x81, 0x23, 0x45, 0x67, 0x89, 0xab,
+		0xcd, 0xef, 0x89, 0xab, 0xcd, 0xef, 0, 0
+	};
+	static const uint8_t sync10[] = {
+		0x35, 0, 0x81, 0x23, 0x45, 0x67, 0, 0xab, 0xcd, 0
+	};
+	struct scsi_rw_10 r;
+	struct scsi_rw_16 w;
+	struct scsi_sync_cache sync;
+
+	memset(&r, 0xa5, sizeof(r));
+	scsi_read_write_10(&r, 1, 0, 0x81234567U, 0xabcd);
+	CHECK(sizeof(r) == sizeof(read10) && !memcmp(&r, read10, sizeof(r)));
+	memset(&w, 0xa5, sizeof(w));
+	scsi_read_write_16(&w, 0, 8, 0x8123456789abcdefULL, 0x89abcdefU);
+	CHECK(sizeof(w) == sizeof(write16) && !memcmp(&w, write16, sizeof(w)));
+	memset(&sync, 0xa5, sizeof(sync));
+	scsi_synchronize_cache(&sync, 0x81234567U, 0xabcd);
+	CHECK(sizeof(sync) == sizeof(sync10) && !memcmp(&sync, sync10, sizeof(sync)));
+}
+
 int
 main(void)
 {
 	struct storvsc_softc sc = { 0 };
+
+	check_command_buffers();
+	puts("PASS  SCSI command buffers, full-width block counts and cache ranges");
 
 	/* Reuse the same client to catch size or version leakage on reconnect. */
 	sc.hs_xactid = (uint64_t)1 << 32;
