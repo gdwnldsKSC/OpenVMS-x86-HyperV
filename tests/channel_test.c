@@ -5,6 +5,18 @@
 
 static const uint8_t user_data[] = { 7, 0, 9, 1, 2 };
 
+static void
+unexpected_event(struct vmbus_channel *ch)
+{
+	CHECK(0);
+}
+
+static void
+unexpected_callback(struct vmbus_channel *ch, void *arg)
+{
+	CHECK(0);
+}
+
 /* Exercise the rings installed by open_br, with the peer on the other end. */
 static void
 exchange(struct vmbus_channel *ch, const struct vmbus_chan_br *rings)
@@ -46,7 +58,7 @@ exchange(struct vmbus_channel *ch, const struct vmbus_chan_br *rings)
 
 static void
 exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
-    int expected, const char *trace, uint8_t disconnect_size)
+    int expected, const char *trace, uint8_t disconnect_size, bool fail_first_close)
 {
 	struct vmbus_softc sc = { 0 };
 	struct vmbus_channel ch = { 0 };
@@ -63,6 +75,11 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 	sc.arg = &host;
 	sc.post = post_message;
 	sc.receive = receive_message;
+	if (fail_first_close) {
+		host.fail_first_close = true;
+		host.vp = 0;
+		sc.signal = sc.opened = unexpected_event;
+	}
 	error = vmbus_scan(&sc, &storage, &ch);
 	if (error) {
 		CHECK(error == expected && ch.ch_vmbus == NULL);
@@ -73,7 +90,7 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 	CHECK(ch.ch_guid_inst.hv_guid[0] == 0x5a && host.offer == 4);
 	CHECK(memcmp(&ch.ch_guid_type, &storage, 16) == 0);
 	CHECK(vmbus_scan(&sc, &storage, &ch) == EBUSY);
-	ch.ch_vcpuid = VP;
+	ch.ch_vcpuid = host.vp;
 	buf = malloc(pages * FRAME);
 	CHECK(buf != NULL);
 	memset(buf, 0xa5, pages * FRAME);
@@ -131,10 +148,12 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 		CHECK(buf[0] == 0xa5 && handle == 0 && strcmp(host.trace, "Q") == 0);
 	}
 
-	error = vmbus_chan_open_br(&ch, &rings, user_data, sizeof(user_data), NULL, NULL);
+	error = vmbus_chan_open_br(&ch, &rings, user_data, sizeof(user_data),
+	    unexpected_callback, &host);
 	CHECK(error == expected);
 	if (!error) {
 		CHECK(ch.ch_opened && ch.ch_bufring_gpadl == host.handle);
+		CHECK(ch.ch_cb == unexpected_callback && ch.ch_cbarg == &host);
 		CHECK((void *)ch.ch_txbr.txbr.vbr == buf);
 		CHECK((void *)ch.ch_rxbr.rxbr.vbr == buf + rings.cbr_txsz);
 		CHECK(ch.ch_txbr.txbr_fvalue == 1 && ch.ch_rxbr.rxbr_fvalue == 0);
@@ -158,13 +177,21 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 		}
 		CHECK(error == 0);
 	} else if (error == EISCONN) {
-		CHECK(!ch.ch_opened && ch.ch_bufring_gpadl == host.handle);
+		CHECK(ch.ch_opened == fail_first_close && host.handle && ch.ch_bufring_gpadl == host.handle);
 		CHECK(vmbus_chan_free(&ch) == EBUSY);
 		CHECK(vmbus_chan_open_br(&ch, &rings, NULL, 0, NULL, NULL) == EBUSY);
+		if (fail_first_close) {
+			/* A lost OPEN might be live, but cannot receive events. */
+			CHECK(sc.primary == &ch && !sc.event_id && !strcmp(host.trace, "QGOC"));
+			CHECK((void *)ch.ch_txbr.txbr.vbr == buf);
+			CHECK((void *)ch.ch_rxbr.rxbr.vbr == buf + rings.cbr_txsz);
+			CHECK(ch.ch_cb == unexpected_callback && ch.ch_cbarg == &host);
+		}
 		host.fault = OK;
 		CHECK(vmbus_chan_close_direct(&ch) == 0);
 	}
 	CHECK(!ch.ch_opened && ch.ch_bufring_gpadl == 0);
+	CHECK(!sc.event_id && !ch.ch_cb && !ch.ch_cbarg);
 	CHECK(ch.ch_txbr.txbr.vbr == NULL && ch.ch_rxbr.rxbr.vbr == NULL);
 	CHECK(vmbus_chan_close_direct(&ch) == 0);
 	CHECK(sc.pending.bus == NULL && strcmp(host.trace, trace) == 0);
@@ -175,7 +202,7 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 static void
 exercise(unsigned pages, enum fault fault, int expected, const char *trace)
 {
-	exercise_map(pages, NULL, fault, expected, trace, 0);
+	exercise_map(pages, NULL, fault, expected, trace, 0, false);
 }
 
 int
@@ -198,7 +225,7 @@ main(void)
 	/* Keep a non-monotonic order through the 26 + 28 + 1 page split. */
 	for (i = 0; i < 55; i++)
 		pfns[i] = base_pfn + 9 + 3 * ((19 * i) % 55);
-	exercise_map(55, pfns, OK, 0, "QGSSOCD", 0);
+	exercise_map(55, pfns, OK, 0, "QGSSOCD", 0, false);
 	puts("PASS  GPADL boundaries, 64-bit frames, two-ring exchange and close");
 
 	puts("Injecting channel failures. The following diagnostics are expected.");
@@ -210,11 +237,12 @@ main(void)
 	exercise(4, WRONG_OPEN_ID, EIO, "QGOCD");
 	exercise(4, SHORT_OPEN, EIO, "QGOCD");
 	exercise(4, LOST_OPEN, ETIMEDOUT, "QGOCD");
+	exercise_map(4, NULL, LOST_OPEN, EISCONN, "QGOCCD", 0, true);
 	exercise(4, FAIL_CLOSE, 0, "QGOCCD");
 	exercise(4, WRONG_DISCONNECT, 0, "QGOCDD");
 	/* Correct handle, but the type-12 response must be exactly 12 bytes. */
-	exercise_map(5, NULL, OK, 0, "QGOCDD", 11);
-	exercise_map(5, NULL, OK, 0, "QGOCDD", 13);
+	exercise_map(5, NULL, OK, 0, "QGOCDD", 11, false);
+	exercise_map(5, NULL, OK, 0, "QGOCDD", 13, false);
 	exercise(4, FAILED_ROLLBACK, EISCONN, "QGODD");
 	puts("PASS  reply validation, rollback and teardown retry");
 	return EXIT_SUCCESS;

@@ -79,6 +79,10 @@ post_message(void *arg, const void *data, size_t length)
 	case 7: /* close */
 		host->trace[step] = 'C';
 		CHECK(length == 12 && word(p + 8) == RELID);
+		if (host->fail_first_close) {
+			host->fail_first_close = false;
+			return EIO;
+		}
 		return host->fault == FAIL_CLOSE ? EIO : 0;
 	case 11: /* disconnect */
 		host->trace[step] = 'D';

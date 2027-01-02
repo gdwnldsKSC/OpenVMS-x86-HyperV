@@ -25,6 +25,7 @@ struct peer {
 	const uint64_t *pfns;
 	uint32_t handle;
 	uint8_t disconnect_size;	/* Override the teardown reply length for fault tests. */
+	bool fail_first_close;
 	char trace[128];
 	uint8_t open_data[120];
 };
