@@ -1193,7 +1193,7 @@ bad_flush(struct storvsc_softc *sc, struct storage_peer *host)
 
 enum final_test {
 	NORMAL_CLOSE, BAD_FLUSH, UNKNOWN_NOTICE, SHORT_NOTICE, TAGGED_NOTICE, IDLE_COMPLETION,
-	BAD_RECOVERY
+	BAD_RECOVERY, WRONG_SIZE_NOTICE
 };
 
 static void
@@ -1228,6 +1228,12 @@ bad_notice(struct storvsc_softc *sc, struct storage_peer *host, enum final_test 
 		break;
 	case SHORT_NOTICE:
 		post_notice(host, 6, 11, 0, true);
+		break;
+	case WRONG_SIZE_NOTICE:
+		/* Send a complete ENUMERATE_BUS using the other protocol layout. */
+		host->accepted = host->target >= 0x0501 ? 0x0402 : 0x0501;
+		post_notice(host, 6, 11, 0, false);
+		host->accepted = host->target;
 		break;
 	case TAGGED_NOTICE:
 		post_notice(host, 6, 2, id, false);
@@ -1377,6 +1383,8 @@ main(void)
 	exercise_connection(&sc, 0x0602, 1, ACCEPT, 0, 4, UNKNOWN_NOTICE);
 	exercise_connection(&sc, 0x0501, 3, ACCEPT, 0, 6, TAGGED_NOTICE);
 	exercise_connection(&sc, 0x0402, 4, ACCEPT, 0, 7, SHORT_NOTICE);
+	exercise_connection(&sc, 0x0501, 3, ACCEPT, 0, 6, WRONG_SIZE_NOTICE);
+	exercise_connection(&sc, 0x0402, 4, ACCEPT, 0, 7, WRONG_SIZE_NOTICE);
 	exercise_connection(&sc, 0x0200, 5, ACCEPT, 0, 8, IDLE_COMPLETION);
 	puts("PASS  ENUMERATE_BUS and REMOVEDEVICE, idle and interleaved notices, malformed packets");
 

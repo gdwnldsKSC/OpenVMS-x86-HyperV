@@ -4,8 +4,7 @@ $! HVD15 protocol and read-only SCSI simulation. No privileged backend.
 $ on warning then exit $status
 $ if f$search("[.tests]contact.dir") .eqs. "" then create/directory [.tests.contact]
 $ options = "/standard=relaxed/define=(VMBUS_USER_TEST,HV_BOOT_DIAG,HV_BOOT_CONTACT)" + -
-    "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc],[.tests]," + -
-    "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
+    "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc],[.tests])"
 $ cc 'options' /object=[.tests.contact]contact_test.obj [.tests]contact_test.c
 $ cc 'options' /object=[.tests.contact]vms_synic.obj [.port.vmbus]vms_synic.c
 $ cc 'options' /object=[.tests.contact]hyperv_x86.obj [.port.vmbus.x86]hyperv_x86.c

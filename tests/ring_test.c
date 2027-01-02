@@ -6,12 +6,7 @@
 #include <stdlib.h>
 #include "loopback.h"
 
-/* Keep the upstream storage header byte-for-byte intact. */
-#pragma pack(push, 1)
-#define __packed
 #include "hv_vstorage.h"
-#undef __packed
-#pragma pack(pop)
 
 typedef char srb_size[sizeof(struct vmscsi_req) == 52 ? 1 : -1];
 typedef char packet_size[sizeof(struct vstor_packet) == 64 ? 1 : -1];

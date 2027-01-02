@@ -7,19 +7,7 @@
 #define VMS_STORVSC_H
 
 #include "vmbus_chanvar.h"
-
-/* Keep the original wire definitions in the pinned FreeBSD header. */
-#pragma pack(push, 1)
-#define __packed
 #include "hv_vstorage.h"
-#undef __packed
-#pragma pack(pop)
-
-typedef char check_vstor_packet[sizeof(struct vstor_packet) == 64 ? 1 : -1];
-typedef char check_vstor_body[offsetof(struct vstor_packet, u) == 12 ? 1 : -1];
-typedef char check_srb_extension[sizeof(struct vmscsi_win8_extension) == 16 ? 1 : -1];
-typedef char check_chan_props[sizeof(struct vmstor_chan_props) == 24 ? 1 : -1];
-typedef char check_chan_id[offsetof(struct vmstor_chan_props, unique_id) == 16 ? 1 : -1];
 
 extern const struct hyperv_guid gStorVscDeviceType;
 
