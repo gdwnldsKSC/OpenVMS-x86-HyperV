@@ -6,6 +6,7 @@ CLUSTER=HVIRQ,,,-
  [.tests.resident]vms_dispatch.obj,-
  [.tests.resident]vmbus_intr.obj,-
  [.tests.resident]vmbus.obj,-
+ [.tests.resident]vms_synic.obj,-
  [.tests.resident]vmbus_chan.obj,-
  [.tests.resident]vmbus_br.obj,-
  [.tests.resident]hyperv_machdep.obj,-

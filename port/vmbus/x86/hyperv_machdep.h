@@ -57,10 +57,14 @@ uint64_t hypercall_md(volatile void *hc_addr, uint64_t in_val,
 #define HV_REF_COUNT_AVAILABLE		CPUID_HV_MSR_TIME_REFCNT
 #endif
 
+/* Shared installation order for interrupt and polling modes. */
+enum { SYNIC_SIMP, SYNIC_SIEFP, SYNIC_SINT, SYNIC_SCONTROL, SYNIC_NREG };
+extern const uint32_t vmbus_synic_msr[SYNIC_NREG];
+
 struct hyperv_synic {
 	struct vmbus_transport *transport;
 	uint64_t entry_va, entry_gpa;
-	uint64_t saved[4], active[4];
+	uint64_t saved[SYNIC_NREG], active[SYNIC_NREG];
 	unsigned installed;
 	bool ready;
 #ifdef HV_BOOT_CONTACT
@@ -71,6 +75,9 @@ struct hyperv_synic {
 /* Read-only CPUID check. No MSRs, guest ID changes or hypercalls. */
 bool hyperv_identify(void);
 int vmbus_synic_probe(struct vmbus_transport *, uint64_t, uint64_t);
+/* Internal to setup. Check ownership, save the MSRs and bind callbacks. */
+int vmbus_synic_prepare(struct hyperv_synic *, struct vmbus_transport *,
+    unsigned, uint64_t, uint64_t);
 
 #ifdef HV_BOOT_CONTACT
 /* Diagnostic contact and unload on VP 0. Use SINT2 polling when offered,

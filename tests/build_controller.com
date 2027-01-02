@@ -38,6 +38,8 @@ $ cc 'options' /object=[.tests.controller]child_test.obj -
     [.tests]child_test.c
 $ cc 'options' /object=[.tests.controller]vmbus.obj -
     [.port.vmbus]vmbus.c
+$ cc 'options' /object=[.tests.controller]synic_unavailable.obj -
+    [.tests]synic_unavailable.c
 $ cc 'options' /object=[.tests.controller]vmbus_chan.obj -
     [.port.vmbus]vmbus_chan.c
 $ cc 'options' /object=[.tests.controller]vmbus_br.obj -
@@ -59,6 +61,7 @@ $ link/executable=[.tests.controller]controller_test.exe/map=[.tests.controller]
     [.tests.controller]channel_peer.obj, -
     [.tests.controller]child_test.obj, -
     [.tests.controller]vmbus.obj, -
+    [.tests.controller]synic_unavailable.obj, -
     [.tests.controller]vmbus_chan.obj, -
     [.tests.controller]vmbus_br.obj, -
     [.tests.controller]vmbus_intr.obj, -

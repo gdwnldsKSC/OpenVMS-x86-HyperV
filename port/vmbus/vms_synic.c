@@ -26,21 +26,14 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/*
- * FreeBSD 14.3 vmbus.c, vmbus_synic_setup and vmbus_synic_teardown.
- * Single VP, no timer. Keep the original disabled state for rollback.
- */
+/* OpenVMS VP 0 checks, transport callbacks and polling diagnostics.
+ * vmbus.c programs the interrupt path and restores both modes. */
 #include "hyperv_machdep.h"
 #include "vmbus_intr.h"
 
 #define HV_REG_ACCESS		(CPUID_HV_MSR_SYNIC | CPUID_HV_MSR_HYPERCALL | \
 			    CPUID_HV_MSR_VP_INDEX)
 #define HV_CALL_ACCESS		0x30	/* PostMessages and SignalEvents */
-
-enum { SIMP, SIEFP, SINT, SCONTROL };
-static const uint32_t synic_msr[] = {
-	MSR_HV_SIMP, MSR_HV_SIEFP, MSR_HV_SINT0 + VMBUS_SINT_MESSAGE, MSR_HV_SCONTROL
-};
 
 bool
 hyperv_identify(void)
@@ -154,7 +147,7 @@ masked_post(void *arg, uint64_t code, uint64_t input)
 		    chan->ch_vmbus == t->owner && param->mp_connid == chan->ch_connid &&
 		    !param->mp_evtflag_ofs && !param->mp_rsvd;
 	}
-	if (allowed && RDMSR(synic_msr[SINT]) == ctx->active[SINT])
+	if (allowed && RDMSR(vmbus_synic_msr[SYNIC_SINT]) == ctx->active[SYNIC_SINT])
 		status = hypercall_md(arg, code, input);
 	ctx->last_status = (uint16_t)status;
 	return (status);
@@ -203,20 +196,20 @@ vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 	if (!hypercall_enabled(gpa))
 		return (ENXIO);
 
-	ctx->saved[SIMP] = RDMSR(MSR_HV_SIMP);
-	ctx->saved[SIEFP] = RDMSR(MSR_HV_SIEFP);
-	ctx->saved[SINT] = RDMSR(synic_msr[SINT]);
-	if ((ctx->saved[SIMP] & MSR_HV_SIMP_ENABLE) ||
-	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_ENABLE) ||
-	    !(ctx->saved[SINT] & MSR_HV_SINT_MASKED) ||
-	    (ctx->saved[SINT] & (MSR_HV_SINT_VECTOR_MASK | MSR_HV_SINT_AUTOEOI |
+	ctx->saved[SYNIC_SIMP] = RDMSR(MSR_HV_SIMP);
+	ctx->saved[SYNIC_SIEFP] = RDMSR(MSR_HV_SIEFP);
+	ctx->saved[SYNIC_SINT] = RDMSR(vmbus_synic_msr[SYNIC_SINT]);
+	if ((ctx->saved[SYNIC_SIMP] & MSR_HV_SIMP_ENABLE) ||
+	    (ctx->saved[SYNIC_SIEFP] & MSR_HV_SIEFP_ENABLE) ||
+	    !(ctx->saved[SYNIC_SINT] & MSR_HV_SINT_MASKED) ||
+	    (ctx->saved[SYNIC_SINT] & (MSR_HV_SINT_VECTOR_MASK | MSR_HV_SINT_AUTOEOI |
 	    MSR_HV_SINT_POLLING)))
 		return (EBUSY);
-	ctx->active[SINT] = ctx->saved[SINT];
-	ctx->active[SIMP] = t->msg.paddr | MSR_HV_SIMP_ENABLE |
-	    (ctx->saved[SIMP] & MSR_HV_SIMP_RSVD_MASK);
-	ctx->active[SIEFP] = t->event.paddr | MSR_HV_SIEFP_ENABLE |
-	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_RSVD_MASK);
+	ctx->active[SYNIC_SINT] = ctx->saved[SYNIC_SINT];
+	ctx->active[SYNIC_SIMP] = t->msg.paddr | MSR_HV_SIMP_ENABLE |
+	    (ctx->saved[SYNIC_SIMP] & MSR_HV_SIMP_RSVD_MASK);
+	ctx->active[SYNIC_SIEFP] = t->event.paddr | MSR_HV_SIEFP_ENABLE |
+	    (ctx->saved[SYNIC_SIEFP] & MSR_HV_SIEFP_RSVD_MASK);
 	ctx->entry_va = va;
 	ctx->entry_gpa = gpa;
 	ctx->last_status = UINT16_MAX;
@@ -228,12 +221,12 @@ vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 	/* Record each write before readback so teardown retains uncertain
 	 * mappings. SCONTROL belongs to the guest and is never changed. */
 	mb();
-	for (i = SIMP; i <= SIEFP; ++i) {
-		if (RDMSR(synic_msr[i]) != ctx->saved[i])
+	for (i = SYNIC_SIMP; i <= SYNIC_SIEFP; ++i) {
+		if (RDMSR(vmbus_synic_msr[i]) != ctx->saved[i])
 			return (vmbus_synic_teardown(ctx) == 0 ? EBUSY : EISCONN);
 		ctx->installed = i + 1;
-		WRMSR(synic_msr[i], ctx->active[i]);
-		if (RDMSR(synic_msr[i]) != ctx->active[i])
+		WRMSR(vmbus_synic_msr[i], ctx->active[i]);
+		if (RDMSR(vmbus_synic_msr[i]) != ctx->active[i])
 			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
 	}
 	if (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 3) & HV_SINT_POLL_AVAILABLE) {
@@ -242,28 +235,29 @@ vmbus_masked_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 		/* Verify Polling while still masked. 0x20 is a valid vector field
 		 * for polling only. Never use the XBUS IRQ or an AutoEOI vector.
 		 * Clear Masked only with Polling set in the same register write. */
-		if (RDMSR(synic_msr[SINT]) != ctx->saved[SINT])
+		if (RDMSR(vmbus_synic_msr[SYNIC_SINT]) != ctx->saved[SYNIC_SINT])
 			return (vmbus_synic_teardown(ctx) == 0 ? EBUSY : EISCONN);
-		staged = ctx->saved[SINT] | MSR_HV_SINT_POLLING | 0x20;
-		ctx->active[SINT] = staged;
-		ctx->installed = SINT + 1;
-		WRMSR(synic_msr[SINT], staged);
-		if (RDMSR(synic_msr[SINT]) != staged)
+		staged = ctx->saved[SYNIC_SINT] | MSR_HV_SINT_POLLING | 0x20;
+		ctx->active[SYNIC_SINT] = staged;
+		ctx->installed = SYNIC_SINT + 1;
+		WRMSR(vmbus_synic_msr[SYNIC_SINT], staged);
+		if (RDMSR(vmbus_synic_msr[SYNIC_SINT]) != staged)
 			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
 		active = staged & ~MSR_HV_SINT_MASKED;
-		WRMSR(synic_msr[SINT], active);
-		value = RDMSR(synic_msr[SINT]);
+		WRMSR(vmbus_synic_msr[SYNIC_SINT], active);
+		value = RDMSR(vmbus_synic_msr[SYNIC_SINT]);
 		if (value != active)
 			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
-		ctx->active[SINT] = active;
+		ctx->active[SYNIC_SINT] = active;
 	}
 	ctx->ready = true;
 	return (0);
 }
 #endif
 
+/* Snapshot all four registers before publishing any mappings. */
 int
-vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
+vmbus_synic_prepare(struct hyperv_synic *ctx, struct vmbus_transport *t,
     unsigned vector, uint64_t entry_va, uint64_t entry_gpa)
 {
 	unsigned i;
@@ -281,23 +275,13 @@ vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 		return (ENXIO);
 
 	/* No takeover of the operating system's existing SynIC or SINT. */
-	for (i = 0; i <= SCONTROL; i++)
-		ctx->saved[i] = RDMSR(synic_msr[i]);
-	if ((ctx->saved[SCONTROL] & MSR_HV_SCTRL_ENABLE) ||
-	    (ctx->saved[SIMP] & MSR_HV_SIMP_ENABLE) ||
-	    (ctx->saved[SIEFP] & MSR_HV_SIEFP_ENABLE) ||
-	    !(ctx->saved[SINT] & MSR_HV_SINT_MASKED))
+	for (i = 0; i < SYNIC_NREG; i++)
+		ctx->saved[i] = RDMSR(vmbus_synic_msr[i]);
+	if ((ctx->saved[SYNIC_SCONTROL] & MSR_HV_SCTRL_ENABLE) ||
+	    (ctx->saved[SYNIC_SIMP] & MSR_HV_SIMP_ENABLE) ||
+	    (ctx->saved[SYNIC_SIEFP] & MSR_HV_SIEFP_ENABLE) ||
+	    !(ctx->saved[SYNIC_SINT] & MSR_HV_SINT_MASKED))
 		return (EBUSY);
-
-	ctx->active[SIMP] = (t->msg.paddr & MSR_HV_SIMP_PGMASK) |
-	    MSR_HV_SIMP_ENABLE | (ctx->saved[SIMP] & MSR_HV_SIMP_RSVD_MASK);
-	ctx->active[SIEFP] = (t->event.paddr & MSR_HV_SIEFP_PGMASK) |
-	    MSR_HV_SIEFP_ENABLE | (ctx->saved[SIEFP] & MSR_HV_SIEFP_RSVD_MASK);
-	ctx->active[SINT] = vector | (ctx->saved[SINT] & MSR_HV_SINT_RSVD_MASK);
-	if (t->intr == NULL || t->intr->ops->auto_eoi)
-		ctx->active[SINT] |= MSR_HV_SINT_AUTOEOI;
-	ctx->active[SCONTROL] = MSR_HV_SCTRL_ENABLE |
-	    (ctx->saved[SCONTROL] & MSR_HV_SCTRL_RSVD_MASK);
 
 	ctx->entry_va = entry_va;
 	ctx->entry_gpa = entry_gpa;
@@ -307,54 +291,5 @@ vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
 	t->hypercall = hypercall_md;
 	t->eom = vmbus_eom;
 	t->poll = vmbus_pause;
-
-	/* Publish zeroed pages before installing them. Enable SynIC last. */
-	mb();
-	for (i = 0; i <= SCONTROL; i++) {
-		ctx->installed = i + 1;
-		WRMSR(synic_msr[i], ctx->active[i]);
-		if (RDMSR(synic_msr[i]) != ctx->active[i])
-			return (vmbus_synic_teardown(ctx) == 0 ? EIO : EISCONN);
-	}
-	ctx->ready = true;
-	return (0);
-}
-
-int
-vmbus_synic_teardown(struct hyperv_synic *ctx)
-{
-	struct vmbus_transport *t;
-	uint64_t value;
-	unsigned i;
-
-	if (ctx == NULL || ctx->transport == NULL)
-		return (EINVAL);
-	t = ctx->transport;
-	if (t->owner != NULL)
-		return (EBUSY);
-	if (RDMSR(MSR_HV_VP_INDEX) != 0)
-		return (EISCONN);
-
-	/* Disable, mask, then remove the pages. Retain them on uncertain
-	 * readback. A retry resumes at the first unconfirmed register. */
-	ctx->ready = false;
-	while (ctx->installed > 0) {
-		i = ctx->installed - 1;
-		value = RDMSR(synic_msr[i]);
-		if (value != ctx->saved[i]) {
-			if (value != ctx->active[i])
-				return (EISCONN);
-			WRMSR(synic_msr[i], ctx->saved[i]);
-			if (RDMSR(synic_msr[i]) != ctx->saved[i])
-				return (EISCONN);
-		}
-		ctx->installed--;
-	}
-	mb();
-	t->arg = NULL;
-	t->hypercall = NULL;
-	t->eom = NULL;
-	t->poll = NULL;
-	memset(ctx, 0, sizeof(*ctx));
 	return (0);
 }

@@ -167,7 +167,8 @@ main(void)
 		&t.msg, &t.event, &t.shared, &t.mnf1, &t.mnf2, &t.input
 	};
 	uint8_t *aligned;
-	unsigned i;
+	uint64_t event;
+	unsigned before, i;
 
 	aligned = memory + ((-(uintptr_t)memory) & 4095);
 	for (i = 0; i < 6; i++) {
@@ -260,6 +261,24 @@ main(void)
 	CHECK(SETUP() == EIO && t.hypercall == NULL);
 	CHECK(memcmp(regs, old, sizeof(regs)) == 0);
 	puts("PASS  SynIC feature gates, VP ownership, setup and rollback");
+
+	/* Stop at a replaced SIEFP. A retry must leave the already restored
+	 * SINT alone even if another user has since changed its vector. */
+	CHECK(SETUP() == 0);
+	before = writes;
+	event = regs[0x82];
+	regs[0x82] = event ^ 0x10000;
+	CHECK(vmbus_synic_teardown(&ctx) == EISCONN);
+	CHECK(!ctx.ready && ctx.installed == 2 && t.arg == &ctx);
+	CHECK(writes == before + 2 && regs[0x82] == (event ^ 0x10000));
+	CHECK(regs[0x80] == old[0x80] && regs[0x92] == old[0x92]);
+	regs[0x82] = event;
+	regs[0x92] ^= 1;
+	CHECK(vmbus_synic_teardown(&ctx) == 0 && t.arg == NULL);
+	CHECK(writes == before + 4 && regs[0x92] == (old[0x92] ^ 1));
+	regs[0x92] = old[0x92];
+	CHECK(memcmp(regs, old, sizeof(regs)) == 0);
+	puts("PASS  SynIC teardown preserves foreign registers and resumes at SIEFP");
 	platform_test(&t);
 	return EXIT_SUCCESS;
 }

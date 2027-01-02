@@ -32,8 +32,8 @@
 #ifdef __VMS
 /* The OpenVMS transport posts messages and bounds the wait for replies. */
 #include "vmbus_intr.h"
-#ifdef HV_BOOT_CONTACT
 #include "hyperv_machdep.h"
+#ifdef HV_BOOT_CONTACT
 #include "vms_boot.h"
 #endif
 
@@ -1420,13 +1420,33 @@ vmbus_handle_intr(struct trapframe *trap_frame)
 #endif
 }
 
-#ifndef __VMS
+#ifdef __VMS
+/* VP 0 uses pre-mapped pages. Install in this order, restore in reverse. */
+const uint32_t vmbus_synic_msr[SYNIC_NREG] = {
+	MSR_HV_SIMP, MSR_HV_SIEFP, MSR_HV_SINT0 + VMBUS_SINT_MESSAGE,
+	MSR_HV_SCONTROL
+};
+
+int
+vmbus_synic_setup(struct hyperv_synic *ctx, struct vmbus_transport *t,
+    unsigned vector, uint64_t entry_va, uint64_t entry_gpa)
+{
+	int error;
+	unsigned i;
+#else
 static void
 vmbus_synic_setup(void *xsc)
 {
 	struct vmbus_softc *sc = xsc;
 	int cpu = curcpu;
+#endif
 	uint64_t val, orig;
+#ifdef __VMS
+
+	error = vmbus_synic_prepare(ctx, t, vector, entry_va, entry_gpa);
+	if (error)
+		return (error);
+#else
 	uint32_t sint;
 
 	if (hyperv_features & CPUID_HV_MSR_VP_INDEX) {
@@ -1439,45 +1459,135 @@ vmbus_synic_setup(void *xsc)
 
 	if (VMBUS_PCPU_GET(sc, vcpuid, cpu) > hv_max_vp_index)
 		hv_max_vp_index = VMBUS_PCPU_GET(sc, vcpuid, cpu);
+#endif
 
 	/*
 	 * Setup the SynIC message.
 	 */
+#ifdef __VMS
+	orig = ctx->saved[SYNIC_SIMP];
+	val = t->msg.paddr & MSR_HV_SIMP_PGMASK;
+#else
 	orig = RDMSR(MSR_HV_SIMP);
 	val = pmap_kextract((vm_offset_t)VMBUS_PCPU_GET(sc, message, cpu)) &
 	    MSR_HV_SIMP_PGMASK;
+#endif
 	val |= MSR_HV_SIMP_ENABLE | (orig & MSR_HV_SIMP_RSVD_MASK);
+#ifdef __VMS
+	ctx->active[SYNIC_SIMP] = val;
+#else
 	WRMSR(MSR_HV_SIMP, val);
+#endif
 	/*
 	 * Setup the SynIC event flags.
 	 */
+#ifdef __VMS
+	orig = ctx->saved[SYNIC_SIEFP];
+	val = t->event.paddr & MSR_HV_SIEFP_PGMASK;
+#else
 	orig = RDMSR(MSR_HV_SIEFP);
 	val = pmap_kextract((vm_offset_t)VMBUS_PCPU_GET(sc, event_flags, cpu)) &
 	    MSR_HV_SIMP_PGMASK;
+#endif
 	val |= MSR_HV_SIEFP_ENABLE | (orig & MSR_HV_SIEFP_RSVD_MASK);
+#ifdef __VMS
+	ctx->active[SYNIC_SIEFP] = val;
+#else
 	WRMSR(MSR_HV_SIEFP, val);
+#endif
 
 	/*
 	 * Configure and unmask SINT for message and event flags.
 	 */
+#ifdef __VMS
+	orig = ctx->saved[SYNIC_SINT];
+	if (t->intr == NULL || t->intr->ops->auto_eoi)
+		vector |= MSR_HV_SINT_AUTOEOI;
+	val = vector |
+#else
 	sint = MSR_HV_SINT0 + VMBUS_SINT_MESSAGE;
 	orig = RDMSR(sint);
 	val = sc->vmbus_idtvec | MSR_HV_SINT_AUTOEOI |
+#endif
 	    (orig & MSR_HV_SINT_RSVD_MASK);
+#ifdef __VMS
+	ctx->active[SYNIC_SINT] = val;
+#else
 	WRMSR(sint, val);
 
 	/*
 	 * Configure and unmask SINT for timer.
 	 */
 	vmbus_synic_setup1(sc);
+#endif
 	/*
 	 * All done; enable SynIC.
 	 */
+#ifdef __VMS
+	orig = ctx->saved[SYNIC_SCONTROL];
+#else
 	orig = RDMSR(MSR_HV_SCONTROL);
+#endif
 	val = MSR_HV_SCTRL_ENABLE | (orig & MSR_HV_SCTRL_RSVD_MASK);
+#ifdef __VMS
+	ctx->active[SYNIC_SCONTROL] = val;
+
+	/* Count a write before checking it so rollback covers uncertain MSRs. */
+	mb();
+	for (i = 0; i < SYNIC_NREG; i++) {
+		ctx->installed = i + 1;
+		WRMSR(vmbus_synic_msr[i], ctx->active[i]);
+		if (RDMSR(vmbus_synic_msr[i]) != ctx->active[i])
+			return (vmbus_synic_teardown(ctx) == 0 ?
+			    EIO : EISCONN);
+	}
+	ctx->ready = true;
+	return (0);
+#else
 	WRMSR(MSR_HV_SCONTROL, val);
+#endif
 }
 
+#ifdef __VMS
+int
+vmbus_synic_teardown(struct hyperv_synic *ctx)
+{
+	struct vmbus_transport *t;
+	uint64_t value;
+	unsigned i;
+
+	if (ctx == NULL || ctx->transport == NULL)
+		return (EINVAL);
+	t = ctx->transport;
+	if (t->owner != NULL)
+		return (EBUSY);
+	if (RDMSR(MSR_HV_VP_INDEX) != 0)
+		return (EISCONN);
+
+	/* Disable, mask, then remove the pages. Retain them on uncertain
+	 * readback. A retry resumes at the first unconfirmed register. */
+	ctx->ready = false;
+	while (ctx->installed > 0) {
+		i = ctx->installed - 1;
+		value = RDMSR(vmbus_synic_msr[i]);
+		if (value != ctx->saved[i]) {
+			if (value != ctx->active[i])
+				return (EISCONN);
+			WRMSR(vmbus_synic_msr[i], ctx->saved[i]);
+			if (RDMSR(vmbus_synic_msr[i]) != ctx->saved[i])
+				return (EISCONN);
+		}
+		ctx->installed--;
+	}
+	mb();
+	t->arg = NULL;
+	t->hypercall = NULL;
+	t->eom = NULL;
+	t->poll = NULL;
+	memset(ctx, 0, sizeof(*ctx));
+	return (0);
+}
+#else
 #if defined(__x86_64__)
 void
 hyperv_vm_tlb_flush(pmap_t pmap, vm_offset_t addr1, vm_offset_t addr2,

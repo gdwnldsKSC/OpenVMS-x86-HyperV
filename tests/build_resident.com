@@ -12,6 +12,7 @@ $ cc 'options' /object=[.tests.resident]vms_dispatch.obj -
     [.port.vmbus]vms_dispatch.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.resident]vmbus_intr.obj [.port.vmbus]vmbus_intr.c
 $ cc 'options' /object=[.tests.resident]vmbus.obj [.port.vmbus]vmbus.c
+$ cc 'options' /object=[.tests.resident]vms_synic.obj [.port.vmbus]vms_synic.c
 $ cc 'options' /object=[.tests.resident]vmbus_chan.obj [.port.vmbus]vmbus_chan.c
 $ cc 'options' /object=[.tests.resident]vmbus_br.obj [.port.vmbus]vmbus_br.c
 $ clang := $sys$system:clang
@@ -28,6 +29,9 @@ $ entry = 0
 $ handler = 0
 $ events = 0
 $ dispatch = 0
+$ prepare = 0
+$ setup = 0
+$ teardown = 0
 $ allocator = 0
 $ platform = 0
 $ lo = 0
@@ -53,6 +57,8 @@ $   last = f$integer("%X"+f$element(2," ",line))
 $ endif
 $ if (name .eqs. "VMS_IRQ_DISPATCH") .or. (name .eqs. "VMBUS_HANDLE_INTR") .or. -
      (name .eqs. "VMBUS_EVENT_PROC") .or. (name .eqs. "VMBUS_INTR_DISPATCH") .or. -
+     (name .eqs. "VMBUS_SYNIC_PREPARE") .or. (name .eqs. "VMBUS_SYNIC_SETUP") .or. -
+     (name .eqs. "VMBUS_SYNIC_TEARDOWN") .or. -
      (name .eqs. "VMS_VECTOR_ALLOC")
 $ then
 $   if f$extract(8,3,value) .nes. "-RC" then goto bad
@@ -62,6 +68,9 @@ $   if name .eqs. "VMS_IRQ_DISPATCH" then entry = address
 $   if name .eqs. "VMBUS_HANDLE_INTR" then handler = address
 $   if name .eqs. "VMBUS_EVENT_PROC" then events = address
 $   if name .eqs. "VMBUS_INTR_DISPATCH" then dispatch = address
+$   if name .eqs. "VMBUS_SYNIC_PREPARE" then prepare = address
+$   if name .eqs. "VMBUS_SYNIC_SETUP" then setup = address
+$   if name .eqs. "VMBUS_SYNIC_TEARDOWN" then teardown = address
 $ endif
 $ goto scan
 $ done:
@@ -70,6 +79,9 @@ $ if (entry .lt. first) .or. (entry .gt. last) then goto bad
 $ if (handler .lt. first) .or. (handler .gt. last) then goto bad
 $ if (events .lt. first) .or. (events .gt. last) then goto bad
 $ if (dispatch .lt. first) .or. (dispatch .gt. last) then goto bad
+$ if (prepare .lt. first) .or. (prepare .gt. last) then goto bad
+$ if (setup .lt. first) .or. (setup .gt. last) then goto bad
+$ if (teardown .lt. first) .or. (teardown .gt. last) then goto bad
 $ if (allocator .lt. first) .or. (allocator .gt. last) .or. (.not. platform) then goto bad
 $ close mapfile
 $ write sys$output "PASS  resident vector allocator linked to SYS$PLATFORM_SUPPORT"

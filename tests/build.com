@@ -25,30 +25,24 @@ $ cc 'options' /object=[.tests]channel_peer.obj [.tests]channel_peer.c
 $ cc 'options' /object=[.tests]storvsc_test.obj [.tests]storvsc_test.c
 $ cc 'options' /object=[.tests]ring_test.obj [.tests]ring_test.c
 $ cc 'options' /object=[.tests]channel_test.obj [.tests]channel_test.c
-$ link/executable=[.tests]ring_test.exe -
-    [.tests]ring_test.obj,[.tests]vmbus_intr.obj, -
-    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+$ cc 'options' /object=[.tests]synic_unavailable.obj [.tests]synic_unavailable.c
+$ bus = "[.tests]vmbus_intr.obj,[.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj"
+$ bus_only = bus + ",[.tests]synic_unavailable.obj"
+$ synic = bus + ",[.tests]vms_synic.obj,[.tests]hyperv_x86.obj"
+$ link/executable=[.tests]ring_test.exe [.tests]ring_test.obj,'bus_only'
 $ link/executable=[.tests]channel_test.exe -
-    [.tests]channel_test.obj,[.tests]channel_peer.obj,[.tests]vmbus_intr.obj, -
-    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+    [.tests]channel_test.obj,[.tests]channel_peer.obj,'bus_only'
 $ link/executable=[.tests]dma_test.exe [.tests]dma_test.obj,[.tests]hyperv_busdma.obj
-$ link/executable=[.tests]hypercall_test.exe -
-    [.tests]hypercall_test.obj,[.tests]hyperv_x86.obj,[.tests]vms_synic.obj
-$ link/executable=[.tests]interrupt_test.exe -
-    [.tests]interrupt_test.obj,[.tests]vmbus_intr.obj, -
-    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+$ link/executable=[.tests]hypercall_test.exe [.tests]hypercall_test.obj,'synic'
+$ link/executable=[.tests]interrupt_test.exe [.tests]interrupt_test.obj,'bus_only'
 $ link/executable=[.tests]synic_test.exe -
-    [.tests]synic_test.obj,[.tests]vms_synic.obj,[.tests]hyperv_x86.obj, -
-    [.tests]vmbus_platform.obj,[.tests]vmbus_intr.obj, -
-    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+    [.tests]synic_test.obj,[.tests]vmbus_platform.obj,'synic'
 $ link/executable=[.tests]transport_test.exe -
     [.tests]transport_test.obj,[.tests]channel_peer.obj, -
-    [.tests]vmbus_transport.obj,[.tests]vmbus_intr.obj, -
-    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+    [.tests]vmbus_transport.obj,'bus_only'
 $ link/executable=[.tests]storvsc_test.exe -
     [.tests]storvsc_test.obj,[.tests]channel_peer.obj,[.tests]hyperv_busdma.obj, -
-    [.tests]hv_storvsc_drv_freebsd.obj,[.tests]scsi_all.obj,[.tests]vmbus_intr.obj, -
-    [.tests]vmbus_br.obj,[.tests]vmbus_chan.obj,[.tests]vmbus.obj
+    [.tests]hv_storvsc_drv_freebsd.obj,[.tests]scsi_all.obj,'bus_only'
 $ run [.tests]ring_test.exe
 $ run [.tests]channel_test.exe
 $ run [.tests]dma_test.exe
