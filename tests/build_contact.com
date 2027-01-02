@@ -1,6 +1,6 @@
 $! SPDX-License-Identifier: BSD-2-Clause
 $! Copyright (c) 2026, gdwnldsKSC
-$! HVD13 protocol and read-only SCSI simulation. No privileged backend.
+$! HVD14 protocol and read-only SCSI simulation. No privileged backend.
 $ on warning then exit $status
 $ if f$search("[.tests]contact.dir") .eqs. "" then create/directory [.tests.contact]
 $ options = "/standard=relaxed/define=(VMBUS_USER_TEST,HV_BOOT_DIAG,HV_BOOT_CONTACT)" + -

@@ -145,6 +145,7 @@ int
 hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 {
 	uint64_t bytes = irp->irp$q_qio_p2;
+	uint64_t lbn;
 	uint32_t generation;
 	bool writing;
 	int status;
@@ -177,7 +178,7 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 	}
 	status = check_function(ucb, irp, &writing);
 	if (status == SS$_NORMAL)
-		status = check_address(ucb, irp, bytes, NULL);
+		status = check_address(ucb, irp, bytes, &lbn);
 	if (status != SS$_NORMAL)
 		return (exe_std$abortio(irp, pcb, ucb, status));
 	if (!bytes && writing && flush_after(irp)) {
@@ -199,6 +200,12 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 		    (VOID_PQ)irp->irp$q_qio_p1, (int)bytes, NULL);
 	if (status != SS$_NORMAL)
 		return (status);
+	/* One locked request is one executive segment. SCSI chunking is
+	 * private to the worker. IOPOST uses the original and accumulated
+	 * counts to decide whether to submit another segment to START. */
+	irp->irp$l_abcnt = 0;
+	irp->irp$l_obcnt = irp->irp$l_bcnt;
+	irp->irp$q_segvbn = lbn;
 	irp->irp$v_func = !writing;
 	irp->irp$q_media = generation;
 	return (enqueue(irp, ucb));
@@ -481,6 +488,11 @@ hv_qio_start(IRP *irp, UCB *ucb)
 	struct hv_disks *set = hv_disk_owner(ucb);
 	FKB *fork;
 
+#ifdef HV_BOOT_CONTACT
+	HV_TRACE(START_IO, ucb->ucb$w_unit, irp->irp$l_func, irp->irp$l_bcnt);
+	if (irp->irp$v_fcode == IO$_READLBLK)
+		HV_TRACE(COUNTS, irp->irp$l_obcnt, irp->irp$l_abcnt, irp->irp$l_bcnt);
+#endif
 	if (!set || !set->cpu) {
 		ioc_std$reqcom(SS$_DEVOFFLINE, 0, ucb);
 		return;

@@ -47,7 +47,8 @@ struct exchange {
 	FKB *pending;
 	unsigned locks, starts, copies, completions;
 	uint32_t status, count;
-	bool short_copy, fail_lock, deferred, writing;
+	uint64_t media_before_reqcom;
+	bool short_copy, fail_lock, locked, deferred, writing;
 	uint8_t buf[PREFIX + HV_MAX_IO + 1];
 };
 
@@ -103,6 +104,12 @@ lock_buffer(IRP *i, PCB *p, UCB *u, CCB *c, VOID_PQ buf, int size, void (*err)()
 	i->irp$pq_extent = (EXT_PQ)q.buf;
 	i->irp$l_extent_boff = PREFIX;
 	i->irp$l_bcnt = size;
+	/* A reused IRP need not supply clean disk segment accounting.
+	 * READLOCK and WRITELOCK only establish the current transfer. */
+	i->irp$l_abcnt = 1024;
+	i->irp$l_obcnt = size + 2048;
+	i->irp$q_segvbn = UINT64_MAX;
+	q.locked = true;
 	return (SS$_NORMAL);
 }
 
@@ -127,6 +134,23 @@ exe_std$qiodrvpkt(IRP *i, UCB *u)
 	CHECK(q.locks == (i->irp$l_bcnt != 0));
 	CHECK(!q.locks || i->irp$v_func == !q.writing);
 	CHECK(!q.completions && !u->ucb$l_irp);
+	if (q.locked) {
+		uint64_t lbn = i->irp$q_qio_p3;
+
+		/* Logical P3 can be a sign-extended longword. Physical P3
+		 * packs cylinder, track and sector into its low 32 bits. */
+		if (lbn >= 0xffffffff80000000ULL)
+			lbn &= UINT32_MAX;
+		if (i->irp$v_fcode == IO$_READPBLK || i->irp$v_fcode == IO$_WRITEPBLK) {
+			unsigned tracks = u->ucb$b_tracks, sectors = u->ucb$b_sectors;
+
+			lbn = (lbn >> 16) * tracks * sectors +
+			    ((lbn >> 8) & 255) * sectors + (lbn & 255);
+		}
+		CHECK(!i->irp$l_abcnt);
+		CHECK(i->irp$l_obcnt == i->irp$q_qio_p2 && i->irp$l_bcnt == i->irp$l_obcnt);
+		CHECK(i->irp$q_segvbn == lbn);
+	}
 	if (hold_queue) {
 		/* Model a busy unit's priority queue, FIFO for ties. */
 		unsigned pos = waiting_count;
@@ -176,10 +200,28 @@ ioc$move_data(VOID_PQ buf, int size, EXT_PQ ext, int offset, uint64 to, int *mov
 void
 ioc_std$reqcom(int lo, int hi, UCB *u)
 {
+	IRP *i = &q.irp;
+
 	CHECK(u == q.ucb && u->ucb$l_irp == &q.irp && !q.completions++);
 	CHECK(q.starts == 1 && !q.pending && !(hi & 0xffff0000U));
-	q.status = lo & 65535;
-	q.count = ((unsigned)lo >> 16) | ((unsigned)hi << 16);
+	/* The two IOSB longwords replace the driver's MEDIA value. */
+	q.media_before_reqcom = i->irp$q_media;
+	i->irp$l_iost1 = lo;
+	i->irp$l_iost2 = hi;
+	CHECK(i->irp$q_media == (((uint64_t)(uint32_t)hi << 32) | (uint32_t)lo));
+	q.status = i->irp$q_media & 65535;
+	q.count = (uint32_t)(i->irp$q_media >> 16);
+	if (q.locked) {
+		/* A successful single segment must close the original request.
+		 * An error ends it with only the bytes already transferred. */
+		CHECK(q.count <= i->irp$l_bcnt && i->irp$l_bcnt == i->irp$l_obcnt);
+		if (q.status & 1)
+			CHECK(q.count == i->irp$l_obcnt);
+		else {
+			CHECK(i->irp$l_abcnt <= i->irp$l_obcnt - q.count);
+			q.count += i->irp$l_abcnt;
+		}
+	}
 	u->ucb$l_irp = NULL;
 }
 
@@ -202,6 +244,13 @@ issue(void)
 	unsigned code = q.irp.irp$v_fcode;
 
 	CHECK(driver$fdt.fdt$ps_func_rtn[code](&q.irp, NULL, q.ucb, NULL) == SS$_FDT_COMPL);
+	if (q.fail_lock) {
+		unsigned i;
+
+		/* An unsuccessful lock consumed and poisoned the IRP. */
+		for (i = 0; i < sizeof(q.irp); ++i)
+			CHECK(((const uint8_t *)&q.irp)[i] == 0xa5);
+	}
 }
 
 static void
@@ -361,7 +410,7 @@ read_ok(struct hv_unit *unit, unsigned func, unsigned bytes, uint64_t p3,
 	issue();
 	CHECK(q.irp.irp$q_media == unit->generation);
 	service();
-	CHECK(q.irp.irp$q_media == lbn);
+	CHECK(q.media_before_reqcom == lbn);
 	verify(SS$_NORMAL, bytes, lbn, calls);
 }
 
@@ -530,7 +579,7 @@ write_case(struct hv_unit *unit, unsigned func, uint64_t p3, uint64_t lbn,
 	issue();
 	CHECK(q.irp.irp$q_media == unit->generation);
 	service();
-	CHECK(q.irp.irp$q_media == lbn);
+	CHECK(q.media_before_reqcom == lbn);
 	disk_done(calls);
 	CHECK(q.completions == 1 && q.copies == 1 && q.status == status && q.count == completed);
 	for (i = 0; i < sizeof(q.buf); i++)
@@ -1220,6 +1269,10 @@ test_qio(struct hv_unit *units, unsigned *vp, bool quiet)
 	if (!quiet)
 		puts("PASS  direct disk FDT, address and size limits, zero length and lock failure");
 
+	read_ok(disk, IO$_READLBLK, 512, 0, 0, 0, 1, 1);
+	read_ok(dvd, IO$_READLBLK, 2048, 64, 64, 16, 1, 1);
+	if (!quiet)
+		puts("PASS  stale IRP counts replaced, single completion for disk and DVD reads");
 	read_ok(disk, IO$_READLBLK | IO$M_INHRETRY, 1, 0, 0, 0, 1, 1);
 	read_ok(disk, IO$_READLBLK, 512, 4095, 4095, 4095, 1, 1);
 	read_ok(disk, IO$_READPBLK, 513, 0x0203, 131, 131, 2, 1);

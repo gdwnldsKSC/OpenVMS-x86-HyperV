@@ -17,57 +17,92 @@ static $DESCRIPTOR(disk, "_HVA1:");
 static $DESCRIPTOR(dvd, "_HVA2:");
 static unsigned char buffer[2048];
 
+/* The kernel's diagnostic output shares the serial console. Print the
+ * service results together after the last driver trace has finished. */
+struct operation {
+	unsigned service, status, count;
+	int issued;
+};
+
+struct result {
+	unsigned assign, deassign;
+	struct operation ack, read, release;
+	int pvd;
+};
+
 static int
-request(unsigned short channel, unsigned unit, const char *name,
-    unsigned function, unsigned bytes, unsigned lbn)
+request(unsigned short channel, struct operation *op, unsigned function,
+    unsigned bytes, unsigned lbn)
 {
 	iosb completion = { 0 };
-	unsigned status, count = 0;
 
-	status = sys$qiow(EFN$C_ENF, channel, function, &completion, 0, 0,
+	op->issued = 1;
+	op->service = sys$qiow(EFN$C_ENF, channel, function, &completion, 0, 0,
 	    bytes ? buffer : NULL, bytes, lbn, 0, 0, 0);
-	memcpy(&count, (unsigned char *)&completion + 2, sizeof(count));
-	printf("HVD13 HVA%u %s service=%08X iosb=%04X count=%u\n",
-	    unit, name, status, (unsigned)completion.iosb$w_status, count);
-	return ((status & 1) && (completion.iosb$w_status & 1) && count == bytes);
+	op->status = completion.iosb$w_status;
+	memcpy(&op->count, (unsigned char *)&completion + 2, sizeof(op->count));
+	return ((op->service & 1) && (op->status & 1) && op->count == bytes);
 }
 
 static int
-check(struct dsc$descriptor_s *device, unsigned unit, unsigned bytes, unsigned lbn)
+check(struct dsc$descriptor_s *device, struct result *r, unsigned bytes, unsigned lbn)
 {
 	unsigned short channel = 0;
-	unsigned status;
 	int ok;
 
-	status = sys$assign(device, &channel, 0, 0);
-	printf("HVD13 HVA%u ASSIGN status=%08X\n", unit, status);
-	if (!(status & 1))
+	r->assign = sys$assign(device, &channel, 0, 0);
+	if (!(r->assign & 1))
 		return (0);
-	ok = request(channel, unit, "PACKACK", IO$_PACKACK, 0, 0);
+	ok = request(channel, &r->ack, IO$_PACKACK, 0, 0);
 	if (ok) {
 		memset(buffer, 0, sizeof(buffer));
-		ok = request(channel, unit, "READLBLK", IO$_READLBLK, bytes, lbn);
-		if (ok && unit == 2) {
-			ok = !memcmp(buffer, "\001CD001\001", 7);
-			printf("HVD13 HVA2 dvd-pvd=%d\n", ok);
+		ok = request(channel, &r->read, IO$_READLBLK, bytes, lbn);
+		if (device == &dvd) {
+			/* On an IOSB failure a signature is evidence of a copy only. */
+			r->pvd = !memcmp(buffer, "\001CD001\001", 7);
+			ok = ok && r->pvd;
 		}
 		memset(buffer, 0, sizeof(buffer));
-		if (!request(channel, unit, "AVAILABLE", IO$_AVAILABLE, 0, 0))
+		if (!request(channel, &r->release, IO$_AVAILABLE, 0, 0))
 			ok = 0;
 	}
-	status = sys$dassgn(channel);
-	printf("HVD13 HVA%u DASSGN status=%08X\n", unit, status);
-	return (ok && (status & 1));
+	r->deassign = sys$dassgn(channel);
+	return (ok && (r->deassign & 1));
+}
+
+static void
+report(unsigned unit, const char *name, const struct operation *op)
+{
+	if (op->issued)
+		printf("HVD14 HVA%u %s service=%08X iosb=%04X count=%u\n",
+		    unit, name, op->service, op->status, op->count);
+}
+
+static void
+summary(unsigned unit, const struct result *r)
+{
+	printf("HVD14 HVA%u ASSIGN status=%08X\n", unit, r->assign);
+	if (!(r->assign & 1))
+		return;
+	report(unit, "PACKACK", &r->ack);
+	report(unit, "READLBLK", &r->read);
+	if (unit == 2 && r->read.issued)
+		printf("HVD14 HVA2 dvd-pvd=%d\n", r->pvd);
+	report(unit, "AVAILABLE", &r->release);
+	printf("HVD14 HVA%u DASSGN status=%08X\n", unit, r->deassign);
 }
 
 int
 main(void)
 {
-	int a, b;
+	struct result a = { 0 }, b = { 0 };
+	int disk_ok, dvd_ok;
 
-	puts("HVD13 QIO_HV_CHECK");
-	a = check(&disk, 1, 512, 0);
-	b = check(&dvd, 2, 2048, 64);
-	printf("HVD13 QIO_HV_CHECK disk=%d dvd=%d\n", a, b);
-	return (a && b ? EXIT_SUCCESS : EXIT_FAILURE);
+	puts("HVD14 QIO_HV_CHECK");
+	disk_ok = check(&disk, &a, 512, 0);
+	dvd_ok = check(&dvd, &b, 2048, 64);
+	summary(1, &a);
+	summary(2, &b);
+	printf("HVD14 QIO_HV_CHECK disk=%d dvd=%d\n", disk_ok, dvd_ok);
+	return (disk_ok && dvd_ok ? EXIT_SUCCESS : EXIT_FAILURE);
 }
