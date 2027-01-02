@@ -27,15 +27,41 @@
 #ifndef _VMBUS_H_
 #define _VMBUS_H_
 
-/* OpenVMS subset of FreeBSD include/vmbus.h for channel setup and in-band packets. */
+#ifdef __VMS
 #include <stddef.h>
 #include <stdint.h>
+typedef uint64_t bus_addr_t;
+/* Use native alignment for channel packets. Check the layout below. */
+#define __packed
+#else
+#include <sys/param.h>
+#include <sys/bus.h>
+#include <sys/_iovec.h>
+#endif
 
+/*
+ * VMBUS version is 32 bit, upper 16 bit for major_number and lower
+ * 16 bit for minor_number.
+ *
+ * 0.13  --  Windows Server 2008
+ * 1.1   --  Windows 7
+ * 2.4   --  Windows 8
+ * 3.0   --  Windows 8.1
+ * 4.0   --  Windows 10
+ * 5.0   --  Newer Windows 10
+ */
+#define VMBUS_VERSION_WS2008		((0 << 16) | (13))
+#define VMBUS_VERSION_WIN7		((1 << 16) | (1))
+#define VMBUS_VERSION_WIN8		((2 << 16) | (4))
 #define VMBUS_VERSION_WIN8_1		((3 << 16) | (0))
 #define VMBUS_VERSION_WIN10		((4 << 16) | (0))
+#define VMBUS_VERSION_WIN10_V5		((5 << 16) | (0))
 
-/* Physical addresses in channel messages are always 64 bits. */
-typedef uint64_t bus_addr_t;
+#define VMBUS_VERSION_MAJOR(ver)	(((uint32_t)(ver)) >> 16)
+#define VMBUS_VERSION_MINOR(ver)	(((uint32_t)(ver)) & 0xffff)
+
+#define VMBUS_CHAN_POLLHZ_MIN		100	/* 10ms interval */
+#define VMBUS_CHAN_POLLHZ_MAX		1000000	/* 1us interval */
 
 /*
  * GPA stuffs.
@@ -43,8 +69,19 @@ typedef uint64_t bus_addr_t;
 struct vmbus_gpa_range {
 	uint32_t	gpa_len;
 	uint32_t	gpa_ofs;
+#ifdef __VMS
 	uint64_t	gpa_page[];
-};
+#else
+	uint64_t	gpa_page[0];
+#endif
+} __packed;
+
+/* This is actually vmbus_gpa_range.gpa_page[1] */
+struct vmbus_gpa {
+	uint32_t	gpa_len;
+	uint32_t	gpa_ofs;
+	uint64_t	gpa_page;
+} __packed;
 
 #define VMBUS_CHANPKT_SIZE_SHIFT	3
 
@@ -57,7 +94,7 @@ struct vmbus_chanpkt_hdr {
 	uint16_t	cph_tlen;	/* total len, in 8 bytes */
 	uint16_t	cph_flags;	/* VMBUS_CHANPKT_FLAG_ */
 	uint64_t	cph_xactid;
-};
+} __packed;
 
 #define VMBUS_CHANPKT_TYPE_INBAND	0x0006
 #define VMBUS_CHANPKT_TYPE_RXBUF	0x0007
@@ -67,42 +104,197 @@ struct vmbus_chanpkt_hdr {
 #define VMBUS_CHANPKT_FLAG_NONE		0
 #define VMBUS_CHANPKT_FLAG_RC		0x0001	/* report completion */
 
+#define VMBUS_CHANPKT_CONST_DATA(pkt)		\
+	(const void *)((const uint8_t *)(pkt) +	\
+	VMBUS_CHANPKT_GETLEN((pkt)->cph_hlen))
+
+/* Include padding */
+#define VMBUS_CHANPKT_DATALEN(pkt)		\
+	(VMBUS_CHANPKT_GETLEN((pkt)->cph_tlen) -\
+	 VMBUS_CHANPKT_GETLEN((pkt)->cph_hlen))
+
+struct vmbus_rxbuf_desc {
+	uint32_t	rb_len;
+	uint32_t	rb_ofs;
+} __packed;
+
+struct vmbus_chanpkt_rxbuf {
+	struct vmbus_chanpkt_hdr cp_hdr;
+	uint16_t	cp_rxbuf_id;
+	uint16_t	cp_rsvd;
+	uint32_t	cp_rxbuf_cnt;
+	struct vmbus_rxbuf_desc cp_rxbuf[];
+} __packed;
+
+#ifdef __VMS
+#undef __packed
 typedef char vmbus_hdr_size[sizeof(struct vmbus_chanpkt_hdr) == 16 ? 1 : -1];
 typedef char vmbus_hdr_id[offsetof(struct vmbus_chanpkt_hdr, cph_xactid) == 8 ? 1 : -1];
-
+#endif
 struct vmbus_chan_br {
 	void		*cbr;
 	bus_addr_t	cbr_paddr;
 	int		cbr_txsz;
 	int		cbr_rxsz;
-	const uint64_t	*cbr_pages;	/* NULL for physically contiguous rings */
+#ifdef __VMS
+	/* Supply all 4 KiB PFNs for noncontiguous rings. Zero for contiguous. */
+	const uint64_t	*cbr_pages;
 	uint32_t	cbr_page_count;
+#endif
 };
 
 struct vmbus_channel;
+struct vmbus_xact;
+struct vmbus_xact_ctx;
+struct hyperv_guid;
+struct task;
+struct taskqueue;
+
 typedef void	(*vmbus_chan_callback_t)(struct vmbus_channel *, void *);
 typedef int	(*vmbus_br_copy_callback_t)(void *, int, void *);
 
-/* Zero before use. Supply the first GPA and optionally all 4 KiB PFNs.
- * On EISCONN retain the memory and retry close_direct until acknowledged. */
+#ifndef __VMS
+static __inline struct vmbus_channel *
+vmbus_get_channel(device_t dev)
+{
+	return device_get_ivars(dev);
+}
+#endif
+
+/*
+ * vmbus_chan_open_br()
+ *
+ * Return values:
+ * 0			Succeeded.
+ * EISCONN		Failed, and the memory passed through 'br' is still
+ *			connected.  Callers must _not_ free the memory
+ *			passed through 'br', if this error happens.
+ * other values		Failed.  The memory passed through 'br' is no longer
+ *			connected.  Callers are free to do anything with the
+ *			memory passed through 'br'.
+ *
+ *
+ *
+ * vmbus_chan_close_direct()
+ *
+ * NOTE:
+ * Callers of this function _must_ make sure to close all sub-channels before
+ * closing the primary channel.
+ *
+ * Return values:
+ * 0			Succeeded.
+ * EISCONN		Failed, and the memory associated with the bufring
+ *			is still connected.  Callers must _not_ free the the
+ *			memory associated with the bufring, if this error
+ *			happens.
+ * other values		Failed.  The memory associated with the bufring is
+ *			no longer connected.  Callers are free to do anything
+ *			with the memory associated with the bufring.
+ */
+#ifndef __VMS
+int		vmbus_chan_open(struct vmbus_channel *chan,
+		    int txbr_size, int rxbr_size, const void *udata, int udlen,
+		    vmbus_chan_callback_t cb, void *cbarg);
+#endif
 int		vmbus_chan_open_br(struct vmbus_channel *chan,
 		    const struct vmbus_chan_br *cbr, const void *udata,
 		    int udlen, vmbus_chan_callback_t cb, void *cbarg);
+#ifndef __VMS
+void		vmbus_chan_close(struct vmbus_channel *chan);
+#endif
 int		vmbus_chan_close_direct(struct vmbus_channel *chan);
-/* A failed standalone connect may leave a nonzero handle. Disconnect it
- * successfully before releasing the associated memory. */
+#ifndef __VMS
+void		vmbus_chan_intr_drain(struct vmbus_channel *chan);
+void		vmbus_chan_run_task(struct vmbus_channel *chan,
+		    struct task *task);
+void		vmbus_chan_set_orphan(struct vmbus_channel *chan,
+		    struct vmbus_xact_ctx *);
+void		vmbus_chan_unset_orphan(struct vmbus_channel *chan);
+const void	*vmbus_chan_xact_wait(const struct vmbus_channel *chan,
+		    struct vmbus_xact *xact, size_t *resp_len, bool can_sleep);
+#else
+/* Retain the mapping until a nonzero handle has been disconnected,
+ * even when a standalone connect returned an error. */
+#endif
+
 int		vmbus_chan_gpadl_connect(struct vmbus_channel *chan,
 		    bus_addr_t paddr, int size, uint32_t *gpadl);
 int		vmbus_chan_gpadl_disconnect(struct vmbus_channel *chan,
 		    uint32_t gpadl);
 
-/* Use only between successful open and the first close attempt. */
+#ifndef __VMS
+void		vmbus_chan_cpu_set(struct vmbus_channel *chan, int cpu);
+void		vmbus_chan_cpu_rr(struct vmbus_channel *chan);
+void		vmbus_chan_set_readbatch(struct vmbus_channel *chan, bool on);
+
+struct vmbus_channel **
+		vmbus_subchan_get(struct vmbus_channel *pri_chan,
+		    int subchan_cnt);
+void		vmbus_subchan_rel(struct vmbus_channel **subchan,
+		    int subchan_cnt);
+void		vmbus_subchan_drain(struct vmbus_channel *pri_chan);
+#endif
+
 int		vmbus_chan_recv(struct vmbus_channel *chan, void *data, int *dlen,
 		    uint64_t *xactid);
+#ifndef __VMS
+int		vmbus_chan_recv_pkt(struct vmbus_channel *chan,
+		    struct vmbus_chanpkt_hdr *pkt, int *pktlen);
+
+int		vmbus_chan_recv_idxadv(struct vmbus_channel *chan,
+		    uint32_t advance);
+int		vmbus_chan_recv_peek(struct vmbus_channel *chan,
+		    void *data, int data_len, uint32_t advance);
+int		vmbus_chan_recv_peek_call(struct vmbus_channel *chan,
+		    int data_len, uint32_t skip,
+		    vmbus_br_copy_callback_t cb, void *cbarg);
+#endif
+
 int		vmbus_chan_send(struct vmbus_channel *chan, uint16_t type,
 		    uint16_t flags, void *data, int dlen, uint64_t xactid);
+#ifndef __VMS
+int		vmbus_chan_send_sglist(struct vmbus_channel *chan,
+		    struct vmbus_gpa sg[], int sglen, void *data, int dlen,
+		    uint64_t xactid);
+#endif
 int		vmbus_chan_send_prplist(struct vmbus_channel *chan,
 		    struct vmbus_gpa_range *prp, int prp_cnt, void *data,
 		    int dlen, uint64_t xactid);
+#ifndef __VMS
+int		vmbus_chan_iov_send(struct vmbus_channel *chan,
+		    const struct iovec iov[], int iovlen,
+		    vmbus_br_copy_callback_t cb, void *cbarg);
+uint32_t	vmbus_chan_write_available(struct vmbus_channel *chan);
+uint32_t	vmbus_chan_read_available(struct vmbus_channel *chan);
+bool		vmbus_chan_write_signal(struct vmbus_channel *chan,
+		    int32_t min_signal_size);
+void		vmbus_chan_set_pending_send_size(struct vmbus_channel *chan,
+		    uint32_t size);
 
-#endif /* _VMBUS_H_ */
+uint32_t	vmbus_chan_id(const struct vmbus_channel *chan);
+uint32_t	vmbus_chan_subidx(const struct vmbus_channel *chan);
+bool		vmbus_chan_is_primary(const struct vmbus_channel *chan);
+bool		vmbus_chan_is_revoked(const struct vmbus_channel *chan);
+bool		vmbus_chan_is_hvs(const struct vmbus_channel *chan);
+bool		vmbus_chan_is_hvs_conn_from_host(
+		    const struct vmbus_channel *chan);
+int		vmbus_req_tl_connect(struct hyperv_guid *,
+		    struct hyperv_guid *);
+
+struct hyperv_guid *
+		vmbus_chan_guid_type(struct vmbus_channel *chan);
+struct hyperv_guid *
+		vmbus_chan_guid_inst(struct vmbus_channel *chan);
+int		vmbus_chan_prplist_nelem(int br_size, int prpcnt_max,
+		    int dlen_max);
+bool		vmbus_chan_rx_empty(const struct vmbus_channel *chan);
+bool		vmbus_chan_tx_empty(const struct vmbus_channel *chan);
+struct taskqueue *
+		vmbus_chan_mgmt_tq(const struct vmbus_channel *chan);
+
+void		vmbus_chan_poll_enable(struct vmbus_channel *chan,
+		    u_int pollhz);
+void		vmbus_chan_poll_disable(struct vmbus_channel *chan);
+#endif
+
+#endif	/* !_VMBUS_H_ */

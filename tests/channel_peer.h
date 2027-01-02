@@ -24,6 +24,7 @@ struct peer {
 	unsigned pages, tx_pages, sent, offer, reply, vp;
 	const uint64_t *pfns;
 	uint32_t handle;
+	uint8_t disconnect_size;	/* Override the teardown reply length for fault tests. */
 	char trace[128];
 	uint8_t open_data[120];
 };

@@ -3,7 +3,7 @@ $! Copyright (c) 2026, gdwnldsKSC
 $! Run from the repository root on OpenVMS x86-64.
 $ on warning then exit $status
 $ options = "/standard=relaxed/define=VMBUS_USER_TEST" + -
-    "/include=([.port.include],[.port.vmbus],[.port.storvsc],[.tests]," + -
+    "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc],[.tests]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests]vmbus_br.obj [.port.vmbus]vmbus_br.c
 $ cc 'options' /object=[.tests]vmbus.obj [.port.vmbus]vmbus.c

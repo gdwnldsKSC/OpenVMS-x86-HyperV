@@ -5,7 +5,7 @@ $ on warning then exit $status
 $ if f$search("[.tests]resident.dir") .eqs. "" then create/directory [.tests.resident]
 $ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + -
     "/instruction=nofloat/pointer_size=32/names=shortened/extern_model=strict_refdef" + -
-    "/first_include=[.port.vmbus]vms_resident.h/include=([.port.include],[.port.vmbus])"
+    "/first_include=[.port.vmbus]vms_resident.h/include=([.port.include],[.port.vmbus],[.port.vmbus.x86])"
 $ cc 'options' /object=[.tests.resident]vms_vector.obj -
     [.port.vmbus]vms_vector.c+sys$library:sys$lib_c.tlb/library
 $ cc 'options' /object=[.tests.resident]vms_dispatch.obj -

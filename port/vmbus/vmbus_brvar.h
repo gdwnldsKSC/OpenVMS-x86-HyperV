@@ -29,8 +29,15 @@
 #ifndef _VMBUS_BRVAR_H_
 #define _VMBUS_BRVAR_H_
 
+#ifdef __VMS
 #include "vmbus_reg.h"
 #include "vms_ring.h"
+#else
+#include <sys/param.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/_iovec.h>
+#endif
 
 struct vmbus_br {
 	struct vmbus_bufring	*vbr;
@@ -76,6 +83,11 @@ struct vmbus_txbr {
 #define txbr_data		txbr.vbr_data
 #define txbr_dsize		txbr.vbr_dsize
 
+#ifndef __VMS
+struct sysctl_ctx_list;
+struct sysctl_oid;
+#endif
+
 static __inline int
 vmbus_txbr_maxpktsz(const struct vmbus_txbr *tbr)
 {
@@ -114,6 +126,12 @@ vmbus_br_nelem(int br_size, int elem_size)
 	elem_size += sizeof(uint64_t);
 	return (br_size / elem_size);
 }
+
+#ifndef __VMS
+void		vmbus_br_sysctl_create(struct sysctl_ctx_list *ctx,
+		    struct sysctl_oid *br_tree, struct vmbus_br *br,
+		    const char *name);
+#endif
 
 void		vmbus_rxbr_init(struct vmbus_rxbr *rbr);
 void		vmbus_rxbr_deinit(struct vmbus_rxbr *rbr);

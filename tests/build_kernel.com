@@ -5,7 +5,7 @@ $ on warning then exit $status
 $ if f$search("[.tests]kernel.dir") .eqs. "" then create/directory [.tests.kernel]
 $ options = "/standard=relaxed/define=VMBUS_KERNEL/assume=noclean_parameters" + -
     "/instruction=nofloat/pointer_size=32/names=shortened" + -
-    "/include=([.port.include],[.port.vmbus],[.port.storvsc]," + -
+    "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ clang := $sys$system:clang
 $ clang -c -mno-red-zone -o [.tests.kernel]hv_x86.obj [.port.vmbus]hv_x86.c

@@ -9,7 +9,7 @@ $ if p1 .eqs. "CONTACT" then defs = "(VMBUS_KERNEL,VMBUS_PRIVATE_ISR,HV_BOOT_DIA
 $ if (p1 .nes. "") .and. (p1 .nes. "DIAG") .and. (p1 .nes. "CONTACT") then exit 44
 $ options = "/standard=relaxed/define=" + defs + -
     "/assume=noclean_parameters/instruction=nofloat/pointer_size=32/names=shortened" + -
-    "/include=([.port.include],[.port.vmbus],[.port.storvsc],[.tests]," + -
+    "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc],[.tests]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests.controller]vms_driver.obj -
     [.port.vmbus]vms_driver.c+sys$library:sys$lib_c.tlb/library

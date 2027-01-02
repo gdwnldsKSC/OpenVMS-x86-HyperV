@@ -35,9 +35,9 @@ void HV_VMBUS_WRMSR(uint32_t, uint64_t);
 
 #define rdmsr(msr)		HV_VMBUS_RDMSR(msr)
 #define wrmsr(msr, val)		HV_VMBUS_WRMSR(msr, val)
-#define MSR_HV_GUEST_OS_ID		0x40000000
 #define MSR_HV_HYPERCALL_LOCKED		0x0002ULL
-#define MSR_HV_HYPERCALL_RSVD_MASK	0x0ffcULL
+/* The reset-only lock bit must never be copied as a reserved bit. */
+#define HV_HYPERCALL_PRESERVE	(MSR_HV_HYPERCALL_RSVD_MASK & ~MSR_HV_HYPERCALL_LOCKED)
 
 int
 hypercall_page_setup(struct hypercall_ctx *ctx, uint64_t va, uint64_t paddr,
@@ -91,7 +91,7 @@ hypercall_page_setup(struct hypercall_ctx *ctx, uint64_t va, uint64_t paddr,
 	 * NOTE: 'reserved' bits MUST be preserved.
 	 */
 	hc = ((paddr >> VMBUS_PAGE_SHIFT) << MSR_HV_HYPERCALL_PGSHIFT) |
-	    (hc_orig & MSR_HV_HYPERCALL_RSVD_MASK) | MSR_HV_HYPERCALL_ENABLE;
+	    (hc_orig & HV_HYPERCALL_PRESERVE) | MSR_HV_HYPERCALL_ENABLE;
 	mb();
 	wrmsr(MSR_HV_HYPERCALL, hc);
 
@@ -99,7 +99,7 @@ hypercall_page_setup(struct hypercall_ctx *ctx, uint64_t va, uint64_t paddr,
 	 * Confirm that Hypercall page did get setup.
 	 */
 	hc = rdmsr(MSR_HV_HYPERCALL);
-	if ((hc & ~MSR_HV_HYPERCALL_RSVD_MASK) ==
+	if ((hc & ~HV_HYPERCALL_PRESERVE) ==
 	    (paddr | MSR_HV_HYPERCALL_ENABLE))
 		return (0);
 failed:
@@ -123,15 +123,15 @@ hypercall_disable(struct hypercall_ctx *ctx)
 		/* Disable Hypercall. Refuse to overwrite another owner's page.
 		 * A rejected enable can leave our PFN with the enable bit clear. */
 		hc = rdmsr(MSR_HV_HYPERCALL);
-		saved = ctx->hc_saved & ~MSR_HV_HYPERCALL_RSVD_MASK;
-		if ((hc & ~MSR_HV_HYPERCALL_RSVD_MASK) != saved) {
+		saved = ctx->hc_saved & ~HV_HYPERCALL_PRESERVE;
+		if ((hc & ~HV_HYPERCALL_PRESERVE) != saved) {
 			if ((hc & MSR_HV_HYPERCALL_LOCKED) ||
 			    (hc & ~(uint64_t)VMBUS_PAGE_MASK) != ctx->hc_paddr)
 				return (EISCONN);
 			wrmsr(MSR_HV_HYPERCALL, saved |
-			    (hc & MSR_HV_HYPERCALL_RSVD_MASK));
+			    (hc & HV_HYPERCALL_PRESERVE));
 			hc = rdmsr(MSR_HV_HYPERCALL);
-			if ((hc & ~MSR_HV_HYPERCALL_RSVD_MASK) != saved)
+			if ((hc & ~HV_HYPERCALL_PRESERVE) != saved)
 				return (EISCONN);
 		}
 

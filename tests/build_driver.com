@@ -12,7 +12,7 @@ $ if contact then defs = "(VMBUS_KERNEL,HV_BOOT_DIAG,HV_BOOT_CONTACT)"
 $ options = "/standard=relaxed/define=" + defs + "/assume=noclean_parameters" + -
     "/instruction=nofloat/pointer_size=32/names=shortened/extern_model=strict_refdef" + -
     "/first_include=[.port.vmbus]vms_resident.h" + -
-    "/include=([.port.include],[.port.vmbus],[.port.storvsc]," + -
+    "/include=([.port.include],[.port.vmbus],[.port.vmbus.x86],[.port.storvsc]," + -
     "[.upstream.freebsd.sys.dev.hyperv.storvsc])"
 $ cc 'options' /object=[.tests.driver]vms_driver.obj -
     [.port.vmbus]vms_driver.c+sys$library:sys$lib_c.tlb/library

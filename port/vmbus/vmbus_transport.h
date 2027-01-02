@@ -31,36 +31,8 @@
 #include "vmbus_chanvar.h"
 #include "hyperv_busdma.h"
 
-/*
- * Hyper-V Monitor Notification Facility
- */
-struct hyperv_mon_param {
-	uint32_t	mp_connid;
-	uint16_t	mp_evtflag_ofs;
-	uint16_t	mp_rsvd;
-};
-
 #define VMBUS_SINT_MESSAGE		2
-#define VMBUS_EVTFLAGS_SIZE		256
-#define HYPERV_MSGTYPE_NONE		0
-#define HYPERCALL_STATUS_SUCCESS	0x0000
 #define HYPERCALL_INSUFFICIENT_BUFFERS	0x0013
-#define HYPERCALL_POST_MESSAGE		0x005c
-#define HYPERCALL_SIGNAL_EVENT		0x005d
-
-#define HYPERCALL_POSTMSGIN_DSIZE_MAX	240
-#define HYPERCALL_POSTMSGIN_SIZE	256
-
-struct hypercall_postmsg_in {
-	uint32_t	hc_connid;
-	uint32_t	hc_rsvd;
-	uint32_t	hc_msgtype;	/* HYPERV_MSGTYPE_ */
-	uint32_t	hc_dsize;
-	uint8_t		hc_data[HYPERCALL_POSTMSGIN_DSIZE_MAX];
-};
-
-typedef char check_post_size[sizeof(struct hypercall_postmsg_in) == 256 ? 1 : -1];
-typedef char check_mon_size[sizeof(struct hyperv_mon_param) == 8 ? 1 : -1];
 
 /*
  * One serialized caller on the VP owning SINT2. Supply six distinct, zeroed,

@@ -154,7 +154,7 @@ receive_message(void *arg, struct vmbus_message *msg)
 	case 12:
 		if (fault == FAILED_ROLLBACK)
 			return ETIMEDOUT;
-		msg->msg_dsize = 12;
+		msg->msg_dsize = host->disconnect_size ? host->disconnect_size : 12;
 		put(p + 8, host->handle + (fault == WRONG_DISCONNECT));
 		return 0;
 	default:

@@ -46,7 +46,7 @@ exchange(struct vmbus_channel *ch, const struct vmbus_chan_br *rings)
 
 static void
 exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
-    int expected, const char *trace)
+    int expected, const char *trace, uint8_t disconnect_size)
 {
 	struct vmbus_softc sc = { 0 };
 	struct vmbus_channel ch = { 0 };
@@ -145,13 +145,15 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 		CHECK(vmbus_chan_open_br(&ch, &rings, NULL, 0, NULL, NULL) == EBUSY);
 		CHECK(buf[FRAME] == 0x77);
 
+		host.disconnect_size = disconnect_size;
 		error = vmbus_chan_close_direct(&ch);
-		if (fault == WRONG_DISCONNECT || fault == FAIL_CLOSE) {
+		if (fault == WRONG_DISCONNECT || fault == FAIL_CLOSE || disconnect_size) {
 			CHECK(error == EISCONN && ch.ch_bufring_gpadl == host.handle);
 			CHECK(vmbus_chan_free(&ch) == EBUSY);
 			CHECK(vmbus_chan_open_br(&ch, &rings, NULL, 0, NULL, NULL) == EBUSY);
 			CHECK(buf[FRAME] == 0x77);
 			host.fault = OK;
+			host.disconnect_size = 0;
 			error = vmbus_chan_close_direct(&ch);
 		}
 		CHECK(error == 0);
@@ -173,7 +175,7 @@ exercise_map(unsigned pages, const uint64_t *pfns, enum fault fault,
 static void
 exercise(unsigned pages, enum fault fault, int expected, const char *trace)
 {
-	exercise_map(pages, NULL, fault, expected, trace);
+	exercise_map(pages, NULL, fault, expected, trace, 0);
 }
 
 int
@@ -196,7 +198,7 @@ main(void)
 	/* Keep a non-monotonic order through the 26 + 28 + 1 page split. */
 	for (i = 0; i < 55; i++)
 		pfns[i] = base_pfn + 9 + 3 * ((19 * i) % 55);
-	exercise_map(55, pfns, OK, 0, "QGSSOCD");
+	exercise_map(55, pfns, OK, 0, "QGSSOCD", 0);
 	puts("PASS  GPADL boundaries, 64-bit frames, two-ring exchange and close");
 
 	puts("Injecting channel failures. The following diagnostics are expected.");
@@ -210,6 +212,9 @@ main(void)
 	exercise(4, LOST_OPEN, ETIMEDOUT, "QGOCD");
 	exercise(4, FAIL_CLOSE, 0, "QGOCCD");
 	exercise(4, WRONG_DISCONNECT, 0, "QGOCDD");
+	/* Correct handle, but the type-12 response must be exactly 12 bytes. */
+	exercise_map(5, NULL, OK, 0, "QGOCDD", 11);
+	exercise_map(5, NULL, OK, 0, "QGOCDD", 13);
 	exercise(4, FAILED_ROLLBACK, EISCONN, "QGODD");
 	puts("PASS  reply validation, rollback and teardown retry");
 	return EXIT_SUCCESS;

@@ -130,6 +130,7 @@ main(void)
 	struct vmbus_channel ch = { 0 };
 	struct vmbus_txbr tx;
 	volatile uint32_t *flags = (uint32_t *)events + (512 + 4) / 4;
+	volatile uint32_t *last = (uint32_t *)events + (512 + 252) / 4;
 	volatile uint32_t *slot = (uint32_t *)messages + 512 / 4;
 	uint64_t data = 0x12345678;
 	struct iovec iov;
@@ -191,12 +192,20 @@ main(void)
 	CHECK(vector.callbacks == 2 && vmbus_rxbr_empty(&ch.ch_rxbr));
 	vmbus_intr_dispatch(&intr);
 	CHECK(intr.pending == 0 && !vector.wrong_context);
-	*flags |= 0x80000000U;
+	/* Channel 2047 ends SINT2. Channel 2048 must not consume SINT3. */
+	sc.event_id = ch.ch_id = 2047;
+	last[0] = 0x80000004U;
+	last[1] = 0x80000001U;
 	deliver();
+	CHECK(last[0] == 4 && last[1] == 0x80000001U && *flags == 4);
 	vmbus_intr_dispatch(&intr);
 	CHECK(vector.callbacks == 2 && vector.wakes == 2 && intr.pending == 0);
+	sc.event_id = 2048;
+	deliver();
+	CHECK(last[1] == 0x80000001U && !intr.pending && vector.wakes == 2);
 
 	CHECK(vmbus_intr_teardown(&intr) == EBUSY && intr.enabled);
+	ch.ch_id = 63;
 	sc.event_id = 0;
 	*flags |= 0x80000000U;
 	deliver();
