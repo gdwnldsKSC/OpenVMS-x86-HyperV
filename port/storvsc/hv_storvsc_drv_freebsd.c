@@ -34,6 +34,9 @@
  */
 #include "storvsc.h"
 #include "scsi_all.h"
+#ifdef HV_BOOT_CONTACT
+#include "vms_boot.h"
+#endif
 
 #define nitems(a)	(sizeof(a) / sizeof((a)[0]))
 #define VSTOR_PKT_SIZE	(sizeof(struct vstor_packet) - vmscsi_size_delta)
@@ -211,6 +214,26 @@ storvsc_receive(struct storvsc_softc *sc, struct vstor_packet *packet, int size,
 static int
 storvsc_wait(struct storvsc_softc *sc, struct vstor_packet *packet, int size)
 {
+#ifdef HV_BOOT_CONTACT
+	/* During initialization the request and its reply share one packet. */
+	if (sc->vmstor_proto_version == VMSTOR_INVALID_PROTOCOL_VERSION) {
+		unsigned op = packet->operation;
+		unsigned version = op == VSTOR_OPERATION_QUERYPROTOCOLVERSION ?
+		    packet->u.version.major_minor : 0;
+		int error = storvsc_receive(sc, packet, size, true, NULL);
+
+		HV_TRACE(EXCHANGE, op, version, error);
+		if (!error) {
+			HV_TRACE(COMPLETION, packet->operation, size, packet->status);
+		} else {
+			struct vmbus_chanpkt_hdr hdr;
+			if (!vmbus_rxbr_peek(&sc->hs_chan->ch_rxbr, &hdr, sizeof(hdr)))
+				HV_TRACE(RING, hdr.cph_type, VMBUS_CHANPKT_GETLEN(hdr.cph_hlen),
+				    VMBUS_CHANPKT_GETLEN(hdr.cph_tlen));
+		}
+		return (error);
+	}
+#endif
 	return (storvsc_receive(sc, packet, size, true, NULL));
 }
 
@@ -588,8 +611,12 @@ hv_storvsc_on_iocompletion(struct storvsc_softc *sc,
 	if (vstor_packet->operation != VSTOR_OPERATION_COMPLETEIO)
 		return (storvsc_abort_io(sc, EIO));
 	result->vstor_status = vstor_packet->status;
-	if (!storvsc_valid_srb(sc, vm_srb, result->residual))
+	if (!storvsc_valid_srb(sc, vm_srb, result->residual)) {
+#ifdef HV_BOOT_CONTACT
+		HV_TRACE(SCSI_SRB, vm_srb->length, vm_srb->srb_status, vm_srb->transfer_len);
+#endif
 		return (storvsc_abort_io(sc, EIO));
+	}
 	result->scsi_status = vm_srb->scsi_status;
 	result->srb_status = vm_srb->srb_status;
 	/* A host can return a failing NTSTATUS alongside the SRB error.
@@ -648,6 +675,24 @@ storvsc_command(struct storvsc_softc *sc, const struct storvsc_lun *dev,
 	if (sc == NULL || sc->hs_chan == NULL || !sc->hs_chan->ch_opened ||
 	    sc->vmstor_proto_version <= 0 || sc->hs_wait == NULL)
 		return (EINVAL);
+#ifdef HV_BOOT_CONTACT
+	/* The boot probe accepts only its data-in commands. */
+	if (direction != READ_TYPE || !cdb_len)
+		return (EINVAL);
+	switch (*(const uint8_t *)cdb) {
+	case REPORT_LUNS:
+	case INQUIRY:
+	case READ_CAPACITY:
+	case READ_10:
+		break;
+	case SERVICE_ACTION_IN:
+		if (cdb_len == 16 && ((const uint8_t *)cdb)[1] == 0x10)
+			break;
+		/* FALLTHROUGH */
+	default:
+		return (EINVAL);
+	}
+#endif
 	if (direction == UNKNOWN_TYPE) {
 		if (length != 0)
 			return (EINVAL);
@@ -672,6 +717,13 @@ storvsc_command(struct storvsc_softc *sc, const struct storvsc_lun *dev,
 		return (ret);
 
 	ret = storvsc_wait(sc, &reply, VSTOR_PKT_SIZE);
+#ifdef HV_BOOT_CONTACT
+	/* Never reset a LUN for the diagnostic. A lost completion requires a
+	 * channel close before the single borrowed probe page can be freed. */
+	if (ret)
+		return (storvsc_abort_io(sc, ret));
+	return (hv_storvsc_on_iocompletion(sc, &reply, &io->result));
+#else
 	if (ret == ETIMEDOUT || ret == EINTR) {
 		/* The host still owns the original mapping. Abort locally,
 		 * issue exactly one reset and wait for both terminal replies. */
@@ -691,6 +743,7 @@ storvsc_command(struct storvsc_softc *sc, const struct storvsc_lun *dev,
 			return (EISCONN);
 	}
 	return (ret);
+#endif
 }
 
 int

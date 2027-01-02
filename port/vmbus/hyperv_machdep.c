@@ -143,14 +143,26 @@ vmbus_synic_probe(struct vmbus_transport *t, uint64_t va, uint64_t gpa)
 }
 
 #ifdef HV_BOOT_CONTACT
-/* No channel events. Only post while SINT2 still has the verified mode. */
+/* Only signal the open primary, using its offered connection ID. Monitor
+ * notifications do not require a hypercall. Keep the SINT2 guard for both
+ * control messages and the signal-event path. */
 static uint64_t
 masked_post(void *arg, uint64_t code, uint64_t input)
 {
 	struct hyperv_synic *ctx = arg;
+	struct vmbus_transport *t = ctx->transport;
 	uint64_t status = 5;	/* HV_STATUS_INVALID_PARAMETER */
+	bool allowed = code == HYPERCALL_POST_MESSAGE;
 
-	if (code == HYPERCALL_POST_MESSAGE && RDMSR(synic_msr[SINT]) == ctx->active[SINT])
+	if (code == HYPERCALL_SIGNAL_EVENT && t && t->owner && !t->unloading) {
+		const struct vmbus_channel *chan = t->owner->primary;
+		const struct hyperv_mon_param *param = t->input.vaddr;
+
+		allowed = chan && chan->ch_opened && !chan->ch_has_mnf &&
+		    chan->ch_vmbus == t->owner && param->mp_connid == chan->ch_connid &&
+		    !param->mp_evtflag_ofs && !param->mp_rsvd;
+	}
+	if (allowed && RDMSR(synic_msr[SINT]) == ctx->active[SINT])
 		status = hypercall_md(arg, code, input);
 	ctx->last_status = (uint16_t)status;
 	return (status);

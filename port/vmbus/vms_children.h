@@ -14,6 +14,9 @@ struct vms_children {
 	struct vmbus_inventory devices;
 	struct vmbus_channel channel;
 	struct hyperv_dma rings;
+#ifdef HV_BOOT_CONTACT
+	struct hyperv_dma probe;	/* Owned until confirmed channel teardown. */
+#endif
 	struct storvsc_softc storage;
 	const struct vmbus_child *attached;
 };
@@ -21,6 +24,9 @@ struct vms_children {
 /* Zero before first use. Detach before UNLOAD, including on failed attach.
  * EISCONN retains the mapping and requires a later teardown attempt. */
 int vms_children_attach(struct vms_children *, struct vmbus_transport *);
+#ifdef HV_BOOT_CONTACT
+int vms_boot_scsi(struct vms_children *);
+#endif
 /* Serialized VP 0 worker, with disk I/O stopped. Reopen the same primary
  * on the connected bus. Keep all mappings resident on every failure. */
 int vms_children_reconnect(struct vms_children *, struct vmbus_transport *);

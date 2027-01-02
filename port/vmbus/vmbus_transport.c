@@ -118,6 +118,9 @@ trace_reply(struct vmbus_transport *t, const struct vmbus_message *copy,
 		    inner == VMBUS_CHANMSG_TYPE_CHOFFER_DONE ||
 		    inner == VMBUS_CHANMSG_TYPE_CONNECT_RESP))
 			return;
+	} else if (t->owner && t->owner->pending.bus == t->owner) {
+		/* GPADL continuations share the original transaction identity. */
+		expected = t->owner->pending.expected;
 	} else if (t->version) {
 		expected = VMBUS_CHANMSG_TYPE_CHOFFER_DONE;
 		if (!error && inner == VMBUS_CHANMSG_TYPE_CHOFFER) {
@@ -134,6 +137,18 @@ trace_reply(struct vmbus_transport *t, const struct vmbus_message *copy,
 	HV_TRACE(WAIT, t->reply_polls, t->reply_timed, elapsed / 10);
 	if (copy != NULL)
 		HV_TRACE(FRAME, copy->msg_type, copy->msg_dsize, inner);
+	if (!error && inner == expected && inner == VMBUS_CHANMSG_TYPE_GPADL_CONNRESP &&
+	    copy->msg_dsize == sizeof(struct vmbus_chanmsg_gpadl_connresp)) {
+		const struct vmbus_chanmsg_gpadl_connresp *r = (const void *)copy->msg_data;
+		HV_TRACE(CONTROL, inner, r->chm_status, r->chm_chanid == t->owner->pending.chanid &&
+		    r->chm_gpadl == t->owner->pending.id);
+	}
+	if (!error && inner == expected && inner == VMBUS_CHANMSG_TYPE_CHOPEN_RESP &&
+	    copy->msg_dsize == sizeof(struct vmbus_chanmsg_chopen_resp)) {
+		const struct vmbus_chanmsg_chopen_resp *r = (const void *)copy->msg_data;
+		HV_TRACE(CONTROL, inner, r->chm_status, r->chm_chanid == t->owner->pending.chanid &&
+		    r->chm_openid == t->owner->pending.id);
+	}
 }
 #endif
 
@@ -240,11 +255,18 @@ vmbus_transport_wait_io(void *channel, bool (*cancelled)(void *), void *arg)
 	volatile uint32_t *flags;
 	unsigned left;
 	uint32_t mask;
+#ifdef HV_BOOT_CONTACT
+	uint64_t start;
+#endif
 
 	if (chan == NULL || !chan->ch_opened || chan->ch_vmbus == NULL ||
 	    chan->ch_vmbus->signal != vmbus_signal || chan->ch_vmbus->primary != chan)
 		return (EINVAL);
 	t = chan->ch_vmbus->arg;
+#ifdef HV_BOOT_CONTACT
+	/* Bound each initialization completion even if EOM polls are slow. */
+	start = t->reply_timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
+#endif
 	flags = (uint32_t *)t->event.vaddr +
 	    VMBUS_SINT_MESSAGE * VMBUS_EVTFLAGS_SIZE / sizeof(*flags) + chan->ch_id / 32;
 	mask = 1U << (chan->ch_id % 32);
@@ -263,6 +285,11 @@ vmbus_transport_wait_io(void *channel, bool (*cancelled)(void *), void *arg)
 			return (EINTR);
 		if (chan->ch_signal_error != 0)
 			return (chan->ch_signal_error);
+#ifdef HV_BOOT_CONTACT
+		if (t->reply_timed && !((t->polls - left) & 31) &&
+		    HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - start >= REPLY_TICKS)
+			return (ETIMEDOUT);
+#endif
 		if (left-- == 0)
 			return (ETIMEDOUT);
 		vmbus_intr_wait(t, VMBUS_INTR_CHANNEL);

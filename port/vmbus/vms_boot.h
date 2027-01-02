@@ -17,9 +17,22 @@
 	X(FRAME, "frame outer=%x bytes=%u inner=%u") \
 	X(VERSION, "request version=%x reply_bytes=%u accepted=%u") \
 	X(POST, "post status=%x owner=%u") \
-	X(STREAM, "offer frames=%u last_bytes=%u status=%x") \
+	X(STREAM, "offer frames=%u last_bytes=%u polls=%u") \
 	X(INVENTORY, "inventory error=%u primary=%u storage=%u") \
 	X(SELECTION, "selection complete=%u subchannels=%u channel=%u") \
+	X(CONTROL, "control reply=%u status=%x matched=%u") \
+	X(NOTIFY, "storage monitor=%u channel=%u vp=%u") \
+	X(EXCHANGE, "VSTOR request=%u version=%x error=%u") \
+	X(COMPLETION, "VSTOR reply=%u bytes=%u status=%x") \
+	X(RING, "ring type=%u header=%u bytes=%u") \
+	X(STORAGE_OPEN, "storage open=%u gpadl=%u error=%u") \
+	X(PROBE_PAGE, "SCSI page error=%u frames=%u target=%u") \
+	X(REPORT, "SCSI report error=%u listed=%u fallback=%u") \
+	X(SCSI_CMD, "SCSI lun=%u opcode=%x error=%u") \
+	X(SCSI_SRB, "SRB length=%u status=%x bytes=%u") \
+	X(SCSI_SENSE, "sense key=%x asc=%x ascq=%x") \
+	X(SCSI_DONE, "SCSI done error=%u reads=%u dvd-pvd=%u") \
+	X(STORAGE_DETACH, "storage detach=%u open=%u gpadl=%u") \
 	X(DRAIN, "unload drained=%u") \
 	X(UNLOAD, "unload error=%u status=%x ack=%u") \
 	X(RESTORE, "restore error=%u retained=%u irqs=%u")

@@ -57,10 +57,12 @@ int hyperv_dma_load(struct hyperv_dma *, void *, uint32_t,
 int hyperv_dma_rings(const struct hyperv_dma *, uint32_t, struct vmbus_chan_br *);
 int hyperv_dma_io(const struct hyperv_dma *, uint32_t, uint32_t, struct storvsc_io *);
 
-#ifdef VMBUS_KERNEL
+#if defined(VMBUS_KERNEL) || (defined(VMBUS_USER_TEST) && defined(HV_BOOT_CONTACT))
 /* Zero before allocation. Free only after the last host reference is gone. */
 int hyperv_dma_alloc(struct hyperv_dma *, uint32_t);
 void hyperv_dma_free(struct hyperv_dma *);
+#endif
+#ifdef VMBUS_KERNEL
 int vmbus_dma_alloc(struct vmbus_transport *);
 int vmbus_dma_free(struct vmbus_transport *);
 #endif

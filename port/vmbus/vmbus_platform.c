@@ -10,46 +10,19 @@
 #ifdef HV_BOOT_CONTACT
 #include "vms_children.h"
 
-/* Reuse the controller's resident inventory. The normal attachment path
- * would allocate rings and open the first storage channel here. */
-static int
-boot_offers(struct vmbus_softc *bus, struct vms_children *children)
-{
-	struct vmbus_inventory *inv = &children->devices;
-	struct vmbus_channel *chan = &children->channel;
-	unsigned i, storage = 0, selected = 0;
-	int error;
-
-	error = vmbus_enumerate(bus, &gStorVscDeviceType, chan, inv);
-	if (inv->complete) {
-		if (error == ENOENT)
-			error = 0;
-		for (i = 0; i < inv->count; ++i)
-			if (!memcmp(&inv->child[i].type, &gStorVscDeviceType,
-			    sizeof(gStorVscDeviceType)))
-				storage++;
-	}
-	if (bus->primary == chan) {
-		selected = chan->ch_id;
-		error = vmbus_chan_free(chan);
-	}
-	HV_TRACE(INVENTORY, error, inv->count, storage);
-	HV_TRACE(SELECTION, inv->complete, inv->subchannels, selected);
-	return (error);
-}
-
 /* One diagnostic exchange on the NOVECTOR path without interrupt delivery. */
 int
 vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
     struct vmbus_softc *bus, struct vms_children *children, uint64_t va,
     uint64_t gpa, unsigned cpus)
 {
-	int error, restore, unload;
+	int error, restore, unload, detach = 0;
 
 	if (p == NULL || t == NULL || bus == NULL || children == NULL || !t->polls)
 		return (EINVAL);
 	if (cpus != 1 || p->transport != NULL || p->hc.hc_addr ||
 	    children->channel.ch_vmbus != NULL || children->rings.vaddr != NULL ||
+	    children->probe.vaddr != NULL ||
 	    children->attached != NULL || children->devices.complete ||
 	    p->synic.transport != NULL || p->intr.transport != NULL || bus->arg != NULL)
 		error = EBUSY;
@@ -82,11 +55,23 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 		HV_TRACE(BUS, error, t->version, hv_boot_irqs);
 		HV_TRACE(POST, p->synic.last_status, t->owner == bus, 0);
 		if (!error) {
-			error = boot_offers(bus, children);
-			HV_TRACE(STREAM, t->offer_frames, t->offer_bytes, p->synic.last_status);
+			struct vmbus_channel *chan = &children->channel;
+
+			/* The one-shot probe never enters native disk publication. */
+			error = vms_children_attach(children, t);
+			HV_TRACE(STORAGE_OPEN, chan->ch_opened, chan->ch_bufring_gpadl != 0, error);
+			if (!error && children->attached != NULL)
+				error = vms_boot_scsi(children);
+			/* A failed rollback may already have posted a teardown.
+			 * Retain the live channel rather than posting it twice. */
+			if (error == EISCONN && (chan->ch_opened || chan->ch_bufring_gpadl))
+				detach = EISCONN;
+			else
+				detach = vms_children_detach(children);
+			HV_TRACE(STORAGE_DETACH, detach, chan->ch_opened, chan->ch_bufring_gpadl != 0);
 		}
 		/* Even after a lost CONNECT reply the host might own the pages. */
-		if (t->owner == bus) {
+		if (!detach && t->owner == bus) {
 			unload = vmbus_transport_disconnect(bus);
 			HV_TRACE(UNLOAD, unload, p->synic.last_status, !unload);
 		}
