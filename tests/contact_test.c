@@ -39,12 +39,22 @@ static bool monitor, fail_alloc, fail_signal, lose_teardown;
 static unsigned allocations, frees, signals, triggers, released, replies;
 static unsigned opened, mapped, open_error, detach_error, version, limit;
 static struct lun_peer probe;
-static enum { EMPTY_REPORT, DISK_DVD, MANY_LUNS, REJECT_REPORT, MISS_READ,
-    BAD_PVD, NO_PROBE_PAGE, NATIVE_PAIR } media;
-#define DVD_LUN ((media == NATIVE_PAIR || media == BAD_PVD) ? 1U : 4U)
+static enum media_kind { EMPTY_REPORT, DISK_DVD, MANY_LUNS, REJECT_REPORT, MISS_READ,
+    BAD_PVD, NO_PROBE_PAGE, NATIVE_PAIR, NATIVE_4K, RESIZED, REPLACED } media;
+#define DVD_LUN ((media == NATIVE_PAIR || media == NATIVE_4K || media == BAD_PVD) ? 1U : 4U)
+#define DISK_BYTES (media == NATIVE_4K ? 4096U : 512U)
 static bool probe_mapped, probe_freed, attention, lost_read;
+static unsigned target_unit, page_events, report_events;
 static unsigned report_error, listed, fallback, done, read_count, dvd_pvd;
 static unsigned scsi_error, lun_events, read_events, results, descriptors;
+static struct {
+	uint8_t completion[80];
+	unsigned after, polls;
+	bool pending, host_timeout, rescan;
+} dvd;
+static struct {
+	unsigned waits, status, polls, us, limits, stop, tx_empty, event_seen, partial;
+} timing;
 volatile unsigned hv_boot_irqs;
 
 void
@@ -76,6 +86,8 @@ hv_boot_trace(enum hv_event event, unsigned a, unsigned b, unsigned c)
 		}
 		if (expected == 4)
 			scan_polls = a;
+		if (dvd.after && ((expected == 12 && lose_teardown) || (expected == 17 && lose_ack)))
+			CHECK(a == 32 && c == 50000);	/* original control deadline */
 	}
 	if (event == HV_EVT_FRAME && expected == 15)
 		inner = c;
@@ -103,21 +115,43 @@ hv_boot_trace(enum hv_event event, unsigned a, unsigned b, unsigned c)
 		version = b;
 		limit = c;
 	}
+	if (event == HV_EVT_PROBE_PAGE && !a) {
+		CHECK(probe_mapped && b == 1);
+		page_events++;
+	}
 	if (event == HV_EVT_REPORT) {
+		report_events++;
 		report_error = a;
 		listed = b;
 		fallback = c;
 	}
 	if (event == HV_EVT_LUN) {
-		CHECK((a == 1 && !b && c == 512) || (a == DVD_LUN + 1 && b == 5 && c == 2048));
+		CHECK((a == 1 && !b && c == DISK_BYTES) || (a == DVD_LUN + 1 && b == 5 && c == 2048));
 		lun_events++;
 	}
 	if (event == HV_EVT_READ) {
-		CHECK((a == 1 && !b && c == 512) || (a == DVD_LUN + 1 && b == 16 && c == 2048));
+		CHECK((a == 1 && !b && c == DISK_BYTES) || (a == DVD_LUN + 1 && b == 16 && c == 2048));
 		read_events++;
 	}
+	if (event == HV_EVT_DATA_WAIT) {
+		CHECK(++timing.waits == read_events);
+		timing.status = a;
+		timing.polls = b;
+		timing.us = c;
+	}
+	if (event == HV_EVT_DATA_LIMIT) {
+		CHECK(++timing.limits == 1 && (a == 1 || a == 2));
+		timing.stop = a;
+		timing.tx_empty = b;
+		timing.event_seen = c;
+	}
+	if (event == HV_EVT_PARTIAL) {
+		CHECK(a == 1 && b == 1 && c == ETIMEDOUT && !timing.partial++);
+		CHECK(!target_unit && probe_freed && frees == 1 && acks == 1);
+		CHECK(!t.owner && !platform.transport && !memcmp(regs, old, sizeof(regs)));
+	}
 	if (event == HV_EVT_RESULT && !a) {
-		CHECK((b == 512 && !c) || (b == 2048 && c == (media != BAD_PVD)));
+		CHECK((b == DISK_BYTES && !c) || (b == 2048 && c == (media != BAD_PVD)));
 		results++;
 		descriptors += c;
 	}
@@ -144,7 +178,7 @@ hyperv_dma_alloc(struct hyperv_dma *dma, uint32_t bytes)
 		if (media == NO_PROBE_PAGE)
 			return (ENOMEM);
 		probe_mapped = true;
-		probe.next = LUN_REPORT;
+		probe.next = target_unit ? LUN_INQUIRY : LUN_REPORT;
 		probe.pfn = base_pfn + 1024;
 		dma->vaddr = probe.page;
 		dma->paddr = probe.pfn * FRAME;
@@ -183,6 +217,7 @@ hyperv_dma_free(struct hyperv_dma *dma)
 		CHECK(!children.channel.ch_opened && !children.channel.ch_bufring_gpadl);
 		probe_mapped = false;
 		probe_freed = true;
+		memset(probe.page, 0xcc, sizeof(probe.page));	/* DMA contents no longer valid. */
 		memset(dma, 0, sizeof(*dma));
 		return;
 	}
@@ -208,7 +243,8 @@ probe_step(void)
 		[LUN_CAPACITY] = { 8, 10, { 0x25 } },
 		[LUN_CAPACITY16] = { 32, 16, { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32 } },
 		[LUN_READ512] = { 512, 10, { 0x28, 0, 0, 0, 0, 0, 0, 0, 1 } },
-		[LUN_READ2048] = { 2048, 10, { 0x28, 0, 0, 0, 0, 16, 0, 0, 1 } }
+		[LUN_READ2048] = { 2048, 10, { 0x28, 0, 0, 0, 0, 16, 0, 0, 1 } },
+		[LUN_READ4096] = { 4096, 10, { 0x28, 0, 0, 0, 0, 0, 0, 0, 1 } }
 	};
 	const uint8_t sparse[] = { 0, DVD_LUN, 8, 10, 11, 17, 29, 37, 52 };
 	enum lun_phase phase = probe.next;
@@ -220,7 +256,7 @@ probe_step(void)
 	struct iovec iov;
 	boolean_t signal;
 
-	CHECK(probe_mapped && !probe_freed && !lost_read && vsp.accepted >= 0x0501);
+	CHECK(probe_mapped && !probe_freed && !lost_read && !dvd.pending && vsp.accepted >= 0x0501);
 	CHECK(vmbus_rxbr_available(&vsp.rx) == sizeof(packet) + 8);
 	CHECK(!vmbus_rxbr_read(&vsp.rx, packet, sizeof(packet), 0, &signal));
 	CHECK(word(packet) == 0x00050009 && word(packet + 4) == 0x0001000d);
@@ -237,7 +273,9 @@ probe_step(void)
 	CHECK(vstor[20] == command[phase].length && vstor[21] == 20);
 	CHECK(vstor[22] == 1 && !vstor[23] && word(vstor + 24) == bytes);
 	CHECK(!memcmp(vstor + 28, command[phase].cdb, 20) && word(vstor + 52) == 0x48);
-	if (phase != LUN_REPORT) {
+	if (target_unit) {
+		CHECK(phase != LUN_REPORT && lun + 1 == target_unit);
+	} else if (phase != LUN_REPORT) {
 		pos = phase == LUN_INQUIRY ? probe.inquiries : probe.inquiries - 1;
 		CHECK(pos < 8);
 		if (media == REJECT_REPORT)
@@ -285,9 +323,9 @@ probe_step(void)
 		probe.capacities++;
 		if (!lun) {
 			memset(data, 0xff, 4);	/* ask for READ CAPACITY(16) */
-			data[6] = 2;
+			data[6] = DISK_BYTES >> 8;
 			probe.next = LUN_CAPACITY16;
-		} else if (!attention) {
+		} else if (!attention && !target_unit) {
 			lun_sense(completion, 6, 0x28);
 			attention = true;
 			bytes = 0;
@@ -302,25 +340,40 @@ probe_step(void)
 	case LUN_CAPACITY16:
 		probe.wide++;
 		data[3] = 1;	/* last LBA 0x100000000 */
-		data[10] = 2;
-		probe.next = LUN_READ512;
+		data[7] = media == RESIZED;
+		data[10] = DISK_BYTES >> 8;
+		probe.next = media == NATIVE_4K ? LUN_READ4096 : LUN_READ512;
 		break;
 	case LUN_READ512:
 	case LUN_READ2048:
+	case LUN_READ4096:
 		probe.reads++;
 		if (media == MISS_READ) {
 			lost_read = true;
 			return;
 		}
-		if (lun)
+		if (lun && dvd.host_timeout) {
+			completion[30] = 9;	/* SRB_STATUS_TIMEOUT is a matched reply. */
+			bytes = 0;
+		} else if (lun) {
 			memcpy(data, media == BAD_PVD ? "\001CD001\002" : "\001CD001\001", 7);
-		else
+			data[2047] = 0x6d;
+		} else {
 			memset(data, 0xa5, bytes);
+			if (target_unit)
+				memset(data, 0x5a, 512);
+		}
 		break;
 	default:
 		CHECK(0);
 	}
 	put(completion + 40, bytes);
+	if (phase == LUN_READ2048 && dvd.after) {
+		CHECK(!monitor && !dvd.polls);
+		memcpy(dvd.completion, completion, sizeof(completion));
+		dvd.pending = true;
+		return;
+	}
 	iov.iov_base = (char *)completion;
 	iov.iov_len = sizeof(completion);
 	CHECK(!vmbus_txbr_write(&vsp.tx, &iov, 1, &signal) && signal);
@@ -406,6 +459,8 @@ offer_frame(struct vmbus_message *slot)
 		offer.chm_montrig = 99;
 	}
 	offer.chm_chinst.hv_guid[0] = sent == 3 ? 2 : sent;
+	if (media == REPLACED && (sent == 2 || sent == 3))
+		offer.chm_chinst.hv_guid[15] = 1;	/* Same channel, different controller. */
 	offer.chm_subidx = sent == 3;
 	if (sent > 1 && mode != NONSTORAGE)
 		offer.chm_chtype = gStorVscDeviceType;
@@ -424,7 +479,8 @@ HV_VMBUS_WRMSR(uint32_t msr, uint64_t value)
 {
 	struct vmbus_message *slot = t.msg.vaddr;
 
-	CHECK((msr & 0xffffff00) == 0x40000000 && ++writes < 128);
+	/* Only the explicitly delayed DVD wait extends the register-write bound. */
+	CHECK((msr & 0xffffff00) == 0x40000000 && ++writes < 128 + dvd.polls);
 	msr &= 255;
 	/* No SCONTROL or unrelated SINT writes. Polling must be verified
 	 * while masked before it becomes the sole delivery mode. */
@@ -444,6 +500,33 @@ HV_VMBUS_WRMSR(uint32_t msr, uint64_t value)
 	if (msr == 0x84) {
 		CHECK(!value && (regs[0x83] & 1) && (regs[0x82] & 1));
 		eoms++;
+		if (dvd.pending) {
+			struct iovec iov;
+			boolean_t signal;
+
+			CHECK(!control.reply && !reply && probe_mapped && !unloads);
+			CHECK(++dvd.polls <= 131072);
+			if (dvd.rescan && dvd.polls == 16) {
+				uint8_t notice[80] = { 0 };
+				uint32_t *flags = (uint32_t *)t.event.vaddr +
+				    VMBUS_SINT_MESSAGE * VMBUS_EVTFLAGS_SIZE / sizeof(*flags);
+
+				put(notice, 0x00020006);	/* in-band, no transaction ID */
+				put(notice + 4, 10);
+				put(notice + 16, 11);	/* ENUMERATE_BUS */
+				iov.iov_base = (char *)notice;
+				iov.iov_len = sizeof(notice);
+				CHECK(!vmbus_txbr_write(&vsp.tx, &iov, 1, &signal) && signal);
+				flags[RELID / 32] |= 1U << (RELID % 32);
+			} else if (dvd.polls == dvd.after) {
+				/* Publish without an event bit. Polling must notice ring data. */
+				iov.iov_base = (char *)dvd.completion;
+				iov.iov_len = sizeof(dvd.completion);
+				CHECK(!vmbus_txbr_write(&vsp.tx, &iov, 1, &signal) && signal);
+				dvd.pending = false;
+			}
+			return;
+		}
 		poll_monitor();
 		if (control.reply) {
 			struct vmbus_message response = { 0 };
@@ -536,6 +619,8 @@ HV_VMBUS_CALL(uint64_t entry, uint64_t code, uint64_t gpa)
 	} else if (req.chm_hdr.chm_type != 16) {
 		CHECK(!reply && !unloads && allocations == 1 && !frees && requests == 1);
 		CHECK(bus.primary == &children.channel && children.channel.ch_id == RELID);
+		if (req.chm_hdr.chm_type == 7)	/* CLOSE ends a missing READ wait. */
+			dvd.pending = false;
 		return (post_message(&control, in->hc_data, in->hc_dsize) ? 5 : 0);
 	} else {
 		CHECK(req.chm_hdr.chm_type == 16 && in->hc_dsize == 8);
@@ -549,8 +634,9 @@ HV_VMBUS_CALL(uint64_t entry, uint64_t code, uint64_t gpa)
 	return (0);
 }
 
+/* Re-arm only the simulated host after a verified teardown. */
 static void
-restored(void)
+reset_peer(void)
 {
 	CHECK(!memcmp(regs, old, sizeof(regs)) && !reply && !hv_boot_irqs);
 	CHECK(!platform.transport && !platform.synic.transport && !platform.hc.hc_addr);
@@ -559,15 +645,17 @@ restored(void)
 	CHECK(!children.devices.complete && !children.rings.vaddr && allocations == frees);
 	CHECK(!probe_mapped && !children.probe.vaddr);
 	CHECK(!control.reply && !bus.event_id && !bus.pending.bus);
+	CHECK(!dvd.pending && !t.data.active && timing.waits == read_events);
+	memset(&dvd, 0, sizeof(dvd));
+	memset(&timing, 0, sizeof(timing));
 	memset(&probe, 0, sizeof(probe));
 	media = EMPTY_REPORT;
+	target_unit = page_events = report_events = 0;
 	probe_freed = attention = lost_read = false;
 	report_error = listed = fallback = done = read_count = dvd_pvd = 0;
 	scsi_error = lun_events = read_events = results = descriptors = 0;
 	memset(&control, 0, sizeof(control));
 	memset(&vsp, 0, sizeof(vsp));
-	memset(t.shared.vaddr, 0, FRAME);
-	memset(&children, 0, sizeof(children));
 	requests = sent = selected = drained = scan_polls = scan_error = 0;
 	complete = primaries = subchannels = controllers = 0;
 	monitor = fail_alloc = fail_signal = lose_teardown = false;
@@ -576,6 +664,174 @@ restored(void)
 	mode = MIXED;
 	writes = contacts = unloads = eoms = 0;
 	sint_writes = ignore_sint = expected = rx_error = rx_slots = rx_polls = rx_us = inner = acks = 0;
+}
+
+static void
+restored(void)
+{
+	reset_peer();
+	memset(t.shared.vaddr, 0, FRAME);
+	memset(&children, 0, sizeof(children));
+}
+
+/* Preserve the actual bus, storage counters and inventory saved at boot.
+ * A second contact must acquire and release its own rings and probe page. */
+static void
+recontact(unsigned unit, enum media_kind source, int error)
+{
+	struct storvsc_lun saved[HV_BOOT_SLOTS];
+	struct hyperv_guid instance = children.instance;
+	uint64_t last = children.storage.hs_xactid;
+	uint32_t handle = bus.vmbus_gpadl;
+	uint8_t data[FRAME] = { 0 };
+
+	reset_peer();
+	media = source;
+	target_unit = unit;
+	memcpy(saved, children.sampled, sizeof(saved));
+	CHECK(instance.hv_guid[0] == 2 && saved[unit - 1].blocks);
+	children.read.expected = saved[unit - 1];
+	CHECK(CONTACT(1) == error);
+	CHECK(!memcmp(saved, children.sampled, sizeof(saved)));
+	CHECK(!memcmp(&instance, &children.instance, sizeof(instance)));
+	CHECK(contacts == 1 && requests == 1 && unloads == 1 && selected == RELID);
+	CHECK(!probe.reports && !report_events && !done);
+	if (source == REPLACED) {
+		CHECK(!probe.inquiries && !probe.capacities && !probe.reads);
+	} else {
+		CHECK(released == handle && children.storage.hs_xactid > last);
+		CHECK(!strcmp(control.trace, "GSSSSOCD") && frees == 1 && probe_freed);
+		CHECK(page_events == 1 && probe.inquiries == 1 && probe.capacities == 1);
+		CHECK(probe.wide == (unit == 1) && lun_events == 1);
+		CHECK(probe.reads == (source != RESIZED) && read_events == probe.reads);
+		CHECK(results == probe.reads && descriptors == (unit == 2 && source != BAD_PVD));
+	}
+	CHECK(children.read.bytes == (error ? 0 : unit == 2 ? 2048 : 512));
+	if (!error && unit == 2) {
+		memcpy(data, "\001CD001\001", 7);
+		data[2047] = 0x6d;
+	} else if (!error)
+		memset(data, 0x5a, 512);
+	CHECK(!memcmp(children.read.data, data, sizeof(data)));
+	if (lose_ack) {
+		CHECK(!acks && t.owner == &bus && t.unloading && platform.transport == &t);
+		CHECK(vmbus_platform_stop(&platform) == EBUSY);
+		lose_ack = false;
+		CHECK(!vmbus_transport_disconnect(&bus) && unloads == 1);
+		CHECK(!vmbus_platform_stop(&platform) && !children.read.bytes);
+	} else
+		CHECK(acks == 1);
+}
+
+/* A local optical timeout can preserve the earlier disk only after a
+ * confirmed detach, UNLOAD and register restore. */
+static void
+dvd_timeout(unsigned polls, unsigned us, unsigned stop)
+{
+	unsigned budget = t.polls;
+
+	media = NATIVE_PAIR;
+	dvd.after = UINT32_MAX;
+	CHECK(!CONTACT(1) && t.polls == budget);
+	CHECK(timing.waits == 2 && timing.status == ETIMEDOUT && timing.us == us);
+	CHECK(timing.polls == polls && dvd.polls == polls && timing.stop == stop);
+	CHECK(timing.tx_empty && !timing.event_seen && timing.partial == 1);
+	CHECK(done == 1 && scsi_error == ETIMEDOUT && read_count == 1 && !dvd_pvd);
+	CHECK(probe.reads == 2 && results == 1 && !strcmp(control.trace, "GSSSSOCD"));
+	CHECK(children.sampled[0].blocks == 0x100000001ULL && !children.sampled[1].blocks);
+	restored();
+}
+
+static void
+exercise_read_wait(void)
+{
+	unsigned i;
+
+	/* 1.5625 ms per EOM. Poll 32 passes the old 25 ms limit, poll 40
+	 * delivers the valid completion and poll 64 reaches exactly 100 ms. */
+	t.polls = 96;
+	tick_step = 15625;
+	media = NATIVE_PAIR;
+	dvd.after = 40;
+	CHECK(!CONTACT(1) && t.polls == 96 && probe.reads == 2 && acks == 1);
+	CHECK(timing.waits == 2 && !timing.status && !timing.limits && !timing.partial);
+	CHECK(timing.polls == 40 && dvd.polls == 40 && timing.us == 62500);
+	CHECK(read_count == 2 && dvd_pvd && children.sampled[1].blocks == 1024);
+	reset_peer();
+	media = NATIVE_PAIR;
+	target_unit = 2;
+	children.read.expected = children.sampled[1];
+	dvd.after = UINT32_MAX;
+	CHECK(CONTACT(1) == ETIMEDOUT && !children.read.bytes && acks == 1);
+	CHECK(!probe.reports && probe.reads == 1 && !done && !timing.partial);
+	CHECK(timing.status == ETIMEDOUT && timing.stop == 1 && timing.polls == 64);
+	CHECK(timing.us == 100000 && children.sampled[0].blocks && children.sampled[1].blocks);
+	restored();
+
+	media = MISS_READ;	/* Disk retains its original clock budget. */
+	CHECK(CONTACT(1) == ETIMEDOUT && lost_read && !timing.partial);
+	CHECK(timing.status == ETIMEDOUT && timing.stop == 1 && timing.polls == 32);
+	CHECK(timing.us == 50000 && probe.reads == 1 && acks == 1);
+	restored();
+	dvd_timeout(64, 100000, 1);
+	puts("PASS  delayed DVD completion, disk deadline and targeted timeout without partial success");
+
+	media = NATIVE_PAIR;
+	dvd.host_timeout = true;
+	CHECK(CONTACT(1) == ETIMEDOUT && !timing.partial && acks == 1);
+	CHECK(timing.status == ETIMEDOUT && !timing.polls && !timing.us && !timing.limits);
+	CHECK(!children.sampled[0].blocks && !children.sampled[1].blocks);
+	restored();
+	media = NATIVE_PAIR;
+	dvd.after = UINT32_MAX;
+	dvd.rescan = true;
+	CHECK(CONTACT(1) == ETIMEDOUT && !timing.partial && acks == 1);
+	CHECK(timing.event_seen && timing.tx_empty && timing.stop == 1);
+	CHECK(timing.polls == 64 && dvd.polls == 64 && timing.us == 100000);
+	CHECK(!children.sampled[0].blocks && !children.sampled[1].blocks);
+	restored();
+	puts("PASS  SRB timeout and mid-read rescan discard samples without extending the wait");
+
+	for (i = 0; i < 3; ++i) {
+		media = NATIVE_PAIR;
+		dvd.after = UINT32_MAX;
+		lose_teardown = i == 0;
+		lose_ack = i == 1;
+		fail_restore = i == 2;
+		CHECK(CONTACT(1) == EISCONN && !timing.partial && platform.transport == &t);
+		CHECK(timing.stop == 1 && timing.polls == 64 && timing.us == 100000);
+		CHECK(!children.sampled[0].blocks && !children.sampled[1].blocks);
+		CHECK(probe.reads == 2 && !strcmp(control.trace, "GSSSSOCD"));
+		if (lose_teardown) {
+			CHECK(!released && !unloads && probe_mapped && !frees && t.owner == &bus);
+			lose_teardown = false;
+			CHECK(!vms_children_detach(&children) && probe_freed && frees == 1);
+		} else
+			CHECK(released && probe_freed && frees == 1 && unloads == 1);
+		if (lose_ack) {
+			CHECK(!acks && t.owner == &bus && t.unloading);
+			lose_ack = false;
+		}
+		if (fail_restore) {
+			CHECK(acks == 1 && !t.owner);
+			fail_restore = false;
+		} else
+			CHECK(!vmbus_transport_disconnect(&bus) && unloads == 1);
+		CHECK(!vmbus_platform_stop(&platform));
+		restored();
+	}
+	puts("PASS  DVD timeout preserves no samples on lost GPADL, UNLOAD or restore failure");
+
+	tick_step = 0;	/* Advertised reference clock stops advancing. */
+	dvd_timeout(384, 0, 2);
+	t.polls = 65536;
+	dvd_timeout(131072, 0, 2);
+	t.polls = 8;
+	timed = false;
+	dvd_timeout(8, 0, 2);
+	timed = true;
+	tick_step = 10000;
+	puts("PASS  timed optical poll multiplier, hard cap and unchanged no-clock fallback");
 }
 
 int
@@ -684,18 +940,35 @@ main(void)
 	CHECK(children.sampled[1].lun == 1 && children.sampled[1].type == 5 &&
 	    children.sampled[1].block_size == 2048 && children.sampled[1].blocks == 1024);
 	CHECK(!children.sampled[0].vendor[0] && !children.sampled[1].product[0]);
-	restored();
+	CHECK(!children.read.bytes && children.instance.hv_guid[0] == 2);
 	puts("PASS  offline geometry follows LUN numbers and excludes invalid DVD signatures");
+	recontact(2, NATIVE_PAIR, 0);
+	recontact(1, NATIVE_PAIR, 0);
+	recontact(1, RESIZED, EIO);
+	recontact(2, BAD_PVD, EIO);
+	recontact(1, REPLACED, EIO);
+	recontact(2, NATIVE_PAIR, 0);
+	lose_ack = true;
+	recontact(2, NATIVE_PAIR, EISCONN);
+	restored();
+	puts("PASS  targeted disk/DVD recontact retains geometry and rejects replacement or lost ACK");
+	media = NATIVE_4K;
+	CHECK(!CONTACT(1) && acks == 1 && children.sampled[0].block_size == 4096);
+	recontact(1, NATIVE_4K, 0);
+	restored();
+	puts("PASS  one native 4K READ(10) returns only the first 512 bytes");
 	media = NO_PROBE_PAGE;
 	CHECK(CONTACT(1) == ENOMEM && !probe_freed && !probe.reports && frees == 1 && acks == 1);
 	CHECK(done == 1 && scsi_error == ENOMEM && !read_count);
 	restored();
 	media = MISS_READ;
 	CHECK(CONTACT(1) == ETIMEDOUT && lost_read && probe.inquiries == 1 && probe.reads == 1);
+	CHECK(timing.stop == 2 && timing.polls == 8 && timing.us == 8000);
 	CHECK(done == 1 && scsi_error == ETIMEDOUT && !read_count && !dvd_pvd);
 	CHECK(!strcmp(control.trace, "GSSSSOCD") && probe_freed && frees == 1 && acks == 1);
 	restored();
 	puts("PASS  missing READ(10) completion stops probing without a reset");
+	exercise_read_wait();
 	mode = EMPTY;
 	CHECK(!CONTACT(1) && complete && !primaries);
 	CHECK(!controllers && !selected && !t.offer_frames && acks == 1 && !allocations);

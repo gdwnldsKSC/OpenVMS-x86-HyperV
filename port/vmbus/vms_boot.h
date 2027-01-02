@@ -7,6 +7,10 @@
 /* Three unsigned fields per event. No pointers, disk IDs or data. */
 #ifdef HV_BOOT_DIAG
 #ifdef HV_BOOT_CONTACT
+#define HV_DATA_EVENTS(X) \
+	X(DATA_WAIT, "data wait error=%u polls=%u elapsed_us=%u") \
+	X(DATA_LIMIT, "data limit=%u tx_empty=%u event=%u") \
+	X(PARTIAL, "partial disk=%u skipped_lun=%u error=%u")
 #define HV_CONTACT_EVENTS(X) \
 	X(GUARD, "contact guard=%u active_cpus=%u polls=%u") \
 	X(OVERLAY, "overlay error=%u id_owned=%u borrowed=%u") \
@@ -36,12 +40,16 @@
 	X(NATIVE_DISK, "native disk=%u type=%u sector=%u") \
 	X(NATIVE_FLAGS, "native offline=%u locked=%u available=%u") \
 	X(NATIVE_SCAN, "native sampled=%u slots=%u bound=%u") \
+	X(QIO, "QIO unit=%u func=%x bytes=%u") \
+	X(QIO_DONE, "QIO status=%x moved=%u unit=%u") \
+	X(QIO_READ, "QIO read error=%u release=%u bytes=%u") \
 	X(STORAGE_DETACH, "storage detach=%u open=%u gpadl=%u") \
 	X(DRAIN, "unload drained=%u") \
 	X(UNLOAD, "unload error=%u status=%x ack=%u") \
 	X(RESTORE, "restore error=%u retained=%u irqs=%u")
 #else
 #define HV_CONTACT_EVENTS(X)
+#define HV_DATA_EVENTS(X)
 #endif
 #define HV_EVENTS(X) \
 	HV_CONTACT_EVENTS(X) \
@@ -80,6 +88,7 @@
 	X(SCAN, "scan start=%u target=%u irqs=%u") \
 	X(LUN, "unit=%u type=%u sector=%u") \
 	X(READ, "READ10 unit=%u lba=%u bytes=%u") \
+	HV_DATA_EVENTS(X) \
 	X(RESULT, "read error=%u transferred=%u dvd-pvd=%u") \
 	X(SENSE, "status vstor=%x srb=%x scsi=%x") \
 	X(ABORT, "abort error=%u next=%u gpadl-held=%u") \

@@ -33,6 +33,9 @@
 extern int EXE$ILLIOFUNC(IRP *, PCB *, UCB *, CCB *);
 extern DDT driver$ddt;
 extern FDT driver$fdt;
+#ifdef HV_BOOT_CONTACT
+void check_contact_copy(void);
+#endif
 
 #define PREFIX 37
 #define P1 0x100000025ULL
@@ -155,6 +158,9 @@ exe_std$iofork_cpu(FKB *f, CPU *cpu)
 int
 ioc$move_data(VOID_PQ buf, int size, EXT_PQ ext, int offset, uint64 to, int *moved)
 {
+#ifdef HV_BOOT_CONTACT
+	check_contact_copy();
+#endif
 	CHECK(!q.copies++ && !q.pending && !q.completions && q.locks == 1);
 	CHECK(to == (q.writing ? FROM_USER_BUFFER : TO_USER_BUFFER));
 	CHECK(ext == (EXT_PQ)q.buf && offset == PREFIX);
@@ -251,6 +257,7 @@ set_volume(struct hv_unit *unit, unsigned function)
 	unsigned calls = flush;
 
 	prepare(unit, function, 0, 0);
+#ifndef HV_BOOT_CONTACT
 	if (function == IO$_PACKACK) {
 		const struct storvsc_lun *dev = unit->lun;
 
@@ -258,6 +265,7 @@ set_volume(struct hv_unit *unit, unsigned function)
 		disk_expect_capacity(dev->target_id, dev->lun, dev->blocks, dev->block_size, DISK_OK);
 		calls = dev->blocks > UINT32_MAX ? 3 : 2;
 	}
+#endif
 	if (flush)
 		disk_expect_flush(unit->lun->target_id, unit->lun->lun, DISK_OK);
 	issue();
@@ -272,6 +280,75 @@ set_volume(struct hv_unit *unit, unsigned function)
 	CHECK(!!(q.ucb->ucb$l_devchar & DEV$M_ODV) == (unit->lun->type == 0));
 #endif
 }
+
+#ifdef HV_BOOT_CONTACT
+/* Drive the real FDT, START and CPU fork for both executive disk units.
+ * Only one native sector per device is admitted by this diagnostic. */
+void
+test_contact_qio(struct hv_unit *units, const unsigned *contacts, bool fail)
+{
+	struct hv_disks *set = hv_qio_target((UCB *)&units[1]);
+	unsigned n;
+
+	CHECK(set && set->cpu == vms_test_cpu() && set->enabled && !set->storage);
+	CHECK(hv_qio_target((UCB *)&units[2]) == set && hv_qio_ready());
+	CHECK(driver$ddt.ddt$ps_start_2 == hv_qio_start);
+	CHECK(driver$fdt.fdt$ps_func_rtn[IO$_READLBLK] == hv_qio_fdt);
+	CHECK(!((driver$fdt.fdt$q_buffered >> IO$_READLBLK) & 1));
+	CHECK((driver$fdt.fdt$q_ok64bit >> IO$_READLBLK) & 1);
+	reject(&units[0], IO$_READLBLK, 512, 0, SS$_DEVOFFLINE);
+	for (n = 1; n <= 2; ++n) {
+		struct hv_unit *dev = &units[n];
+		UCB *u = (UCB *)dev;
+		unsigned bytes = n == 1 ? 512 : 2048;
+		unsigned lbn = n == 1 ? 0 : 64;
+
+		prepare(dev, IO$_READLBLK, bytes, lbn);
+		issue();
+		service();
+		verify(SS$_VOLINV, 0, 0, 0);
+		set_volume(dev, IO$_PACKACK);
+		reject(dev, IO$_READPBLK, bytes, 0, SS$_ILLIOFUNC);
+		reject(dev, IO$_WRITELBLK, bytes, lbn, SS$_WRITLCK);
+		reject(dev, IO$_WRITEPBLK, bytes, 0, SS$_WRITLCK);
+		reject(dev, IO$_FLUSH, 0, 0, SS$_WRITLCK);
+		reject(dev, IO$_READLBLK, bytes, n == 1 ? 1 : 16, SS$_BADPARAM);
+		reject(dev, IO$_READLBLK, n == 1 ? 1024 : 512, lbn, SS$_BADPARAM);
+		prepare(dev, IO$_READLBLK, bytes, lbn);
+		q.irp.irp$q_qio_p4 = HV_QIO_FUA;
+		issue();
+		CHECK(!q.locks && !q.starts);
+		verify(SS$_BADPARAM, 0, 0, 0);
+
+		prepare(dev, IO$_READLBLK, bytes, lbn);
+		issue();
+		u->ucb$v_cancel = 1;
+		service();
+		u->ucb$v_cancel = 0;
+		verify(SS$_CANCEL, 0, 0, 0);
+
+		prepare(dev, IO$_READLBLK, bytes, lbn);
+		issue();
+		CHECK(q.locks == 1 && q.starts == 1 && *contacts == n);
+		service();
+		CHECK(*contacts == n + 1);
+		if (fail) {
+			verify(SS$_DRVERR, 0, 0, 0);
+			CHECK(!set->enabled && !hv_qio_ready());
+			reject(&units[1], IO$_READLBLK, 512, 0, SS$_DEVOFFLINE);
+			reject(&units[2], IO$_READLBLK, 2048, 64, SS$_DEVOFFLINE);
+			CHECK(*contacts == n + 1);
+			puts("PASS  failed read contact or cleanup blocks both units without a copy");
+			return;
+		}
+		verify(SS$_NORMAL, bytes, lbn, 0);
+		CHECK(u->ucb$v_valid && hv_qio_ready());
+		set_volume(dev, IO$_AVAILABLE);
+		CHECK(*contacts == n + 1 && hv_qio_target(u) == set);
+	}
+	puts("PASS  local PACKACK and AVAILABLE, disk LBN 0 and DVD LBN 64 after teardown");
+}
+#endif
 
 static void
 read_ok(struct hv_unit *unit, unsigned func, unsigned bytes, uint64_t p3,

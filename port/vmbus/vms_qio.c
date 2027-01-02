@@ -5,6 +5,9 @@
 /* OpenVMS direct disk I/O. Keep host access confined to resident
  * driver memory. Only the executive handles the caller's address space. */
 #include "vms_disk.h"
+#ifdef HV_BOOT_CONTACT
+#include "vms_boot.h"
+#endif
 #include "hv_qio.h"
 #include <devdef.h>
 #include <spldef.h>
@@ -114,6 +117,27 @@ check_address(UCB *ucb, const IRP *irp, uint64_t bytes, uint64_t *address)
 	return (SS$_NORMAL);
 }
 
+#ifdef HV_BOOT_CONTACT
+/* Only the two reads verified during discovery. Recheck the exact
+ * operation in the fork even if a request bypassed the FDT. */
+static int
+boot_function(struct hv_unit *unit, IRP *irp, uint64_t bytes)
+{
+	bool dvd = unit->lun->type == 5;
+
+	if (diag_output(irp))
+		return (SS$_WRITLCK);
+	if (irp->irp$l_func == IO$_PACKACK || irp->irp$l_func == IO$_AVAILABLE)
+		return (SS$_NORMAL);
+	if (irp->irp$l_func != IO$_READLBLK)
+		return (SS$_ILLIOFUNC);
+	if (bytes != (dvd ? 2048 : 512) || irp->irp$q_qio_p3 != (dvd ? 64 : 0) ||
+	    irp->irp$q_qio_p4 != 0)
+		return (SS$_BADPARAM);
+	return (SS$_NORMAL);
+}
+#endif
+
 /* Capture the medium generation before locking P1. A failed lock can
  * consume the IRP. While queued, MEDIA holds the generation and P3
  * retains the original address for validation at fork IPL. */
@@ -132,6 +156,12 @@ hv_qio_fdt(IRP *irp, PCB *pcb, UCB *ucb, CCB *ccb)
 	generation = atomic_load_acq_32(&((struct hv_unit *)ucb)->generation);
 	if (hv_qio_target(ucb) == NULL)
 		return (exe_std$abortio(irp, pcb, ucb, SS$_DEVOFFLINE));
+#ifdef HV_BOOT_CONTACT
+	HV_TRACE(QIO, ucb->ucb$w_unit, irp->irp$l_func, bytes);
+	status = boot_function((struct hv_unit *)ucb, irp, bytes);
+	if (status != SS$_NORMAL)
+		return (exe_std$abortio(irp, pcb, ucb, status));
+#endif
 #ifdef HV_BOOT_DIAG
 	if (diag_output(irp))
 		return (exe_std$abortio(irp, pcb, ucb, SS$_WRITLCK));
@@ -350,6 +380,51 @@ active_qio(struct hv_disks *set, struct hv_slot *slot, IRP *irp, int *moved)
 	return (status);
 }
 
+#ifdef HV_BOOT_CONTACT
+/* Acknowledgment permits the test read. The new contact revalidates the
+ * controller and geometry before issuing READ(10) for that LUN alone. */
+static int
+boot_qio(struct hv_unit *unit, IRP *irp, int *moved)
+{
+	UCB *ucb = (UCB *)unit;
+	unsigned bytes = irp->irp$l_bcnt;
+	uint8_t *data;
+	int status;
+
+	status = boot_function(unit, irp, bytes);
+	if (status != SS$_NORMAL)
+		return (status);
+	if (irp->irp$l_func == IO$_PACKACK) {
+		ucb->ucb$v_valid = 1;
+		return (SS$_NORMAL);
+	}
+	if (irp->irp$l_func == IO$_AVAILABLE) {
+		hv_disk_release(unit);
+		return (SS$_NORMAL);
+	}
+	if (!ucb->ucb$v_valid)
+		return (SS$_VOLINV);
+	if (!irp->irp$v_func || !irp->irp$pq_extent)
+		return (SS$_BADPARAM);
+	status = hv_boot_read_block(unit, bytes, &data);
+	if (status != SS$_NORMAL)
+		return (status);
+	if (ucb->ucb$v_cancel)
+		status = SS$_CANCEL;
+	else {
+		status = ioc$move_to_user(data, bytes, irp->irp$pq_extent,
+		    irp->irp$l_extent_boff, moved);
+		if ((unsigned)*moved > bytes) {
+			*moved = 0;
+			status = SS$_DRVERR;
+		} else if ((status & 1) && *moved != bytes)
+			status = SS$_DRVERR;
+	}
+	hv_boot_clear_block();
+	return (status);
+}
+#endif
+
 /* One active IRP per UCB. All forks run with the same IOLOCK8 held, so
  * the primary ring and bounce buffer are serialized across units. */
 void
@@ -372,6 +447,11 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 		status = SS$_DEVOFFLINE;
 	else if (irp->irp$q_media != atomic_load_acq_32(&slot->unit->generation))
 		status = SS$_VOLINV;
+#ifdef HV_BOOT_CONTACT
+	else
+		status = boot_qio(slot->unit, irp, &moved);
+	HV_TRACE(QIO_DONE, status, moved, ucb->ucb$w_unit);
+#else
 	else if (hv_rescan_needed()) {
 		slot->held = irp;
 		return;
@@ -386,6 +466,7 @@ hv_qio_fork(int64 fr3, int64 fr4, FKB *fork)
 	}
 	if (ready)
 		hv_rescan_needed();
+#endif
 	/* The disk IOSB has a 32-bit byte count starting at byte two.
 	 * REQCOM may immediately start another IRP on this same slot. */
 	ioc_std$reqcom((status & 0xffffU) | ((uint32_t)moved << 16),

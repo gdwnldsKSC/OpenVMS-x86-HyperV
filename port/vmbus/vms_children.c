@@ -152,9 +152,11 @@ boot_status(unsigned lun, unsigned op, int error, const struct storvsc_result *r
 
 static int
 boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
-    unsigned *reads, bool *found_pvd)
+    unsigned *reads, bool *found_pvd, bool *partial)
 {
 	struct storvsc_softc *stor = &children->storage;
+	struct vmbus_transport *t = children->channel.ch_vmbus->arg;
+	struct hv_boot_read *read = &children->read;
 	struct storvsc_lun dev = { 0 };
 	unsigned lba, attempt;
 	bool dvd, pvd;
@@ -167,6 +169,8 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
 	boot_status(lun, INQUIRY, error, &io->result);
 	if (error)
 		return (error);
+	if (read->expected.blocks && dev.type != read->expected.type)
+		return (EIO);
 	if (dev.type != 0 && dev.type != 5)
 		return (0);
 
@@ -186,6 +190,9 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
 	HV_TRACE(LUN, lun + 1, dev.type, dev.block_size);
 	if (error)
 		return (error);
+	if (read->expected.blocks && (dev.block_size != read->expected.block_size ||
+	    dev.blocks != read->expected.blocks))
+		return (EIO);
 	dvd = dev.type == 5;
 	if (dvd ? (dev.block_size != 2048 || dev.blocks <= 16) :
 	    (dev.block_size != 512 && dev.block_size != 4096))
@@ -194,12 +201,28 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
 	io->length = dev.block_size;
 	memset(io->data, 0, io->length);
 	HV_TRACE(READ, lun + 1, lba, io->length);
+	vmbus_read_begin(t, dvd);
 	error = hv_storvsc_read_10(stor, &dev, io, lba, 1);
+	if (!error && io->result.transferred != dev.block_size)
+		error = EIO;
+	/* Only a local optical wait expiry after the disk's full transfer
+	 * qualifies. A host error or topology notification invalidates it. */
+	if (vmbus_read_end(t, error) && partial && dvd && lun == 1 &&
+	    !stor->hs_rescan && !children->sampled[0].type && children->sampled[0].blocks)
+		*partial = true;
 	if (error)
 		boot_status(lun, READ_10, error, &io->result);
 	pvd = !error && dvd && io->result.transferred == 2048 &&
 	    io->data[0] == 1 && !memcmp(io->data + 1, "CD001", 5) && io->data[6] == 1;
 	HV_TRACE(RESULT, error, io->result.transferred, pvd);
+	if (read->expected.blocks) {
+		if (error || (dvd && !pvd) || stor->hs_rescan)
+			return (error ? error : EIO);
+		/* Stage only the requested bytes before the GPADL is released. */
+		read->bytes = dvd ? 2048 : 512;
+		memcpy(read->data, io->data, read->bytes);
+		return (0);
+	}
 	if (!error)
 		(*reads)++;
 	if (pvd)
@@ -221,7 +244,7 @@ boot_lun(struct vms_children *children, struct storvsc_io *io, unsigned lun,
  * A valid empty report issues no INQUIRY. A rejected report can fall back
  * to the first eight addresses without starting the full disk worker. */
 int
-vms_boot_scsi(struct vms_children *children)
+vms_boot_scsi(struct vms_children *children, bool *partial)
 {
 	struct storvsc_lun zero = { 0 };
 	struct storvsc_io io = { 0 };
@@ -231,10 +254,22 @@ vms_boot_scsi(struct vms_children *children)
 	bool fallback, pvd = false;
 	int error, first = 0;
 
+	*partial = false;
 	error = hyperv_dma_alloc(&children->probe, VMBUS_PAGE_SIZE);
 	if (!error)
 		error = hyperv_dma_io(&children->probe, 0, VMBUS_PAGE_SIZE, &io);
 	HV_TRACE(PROBE_PAGE, error, children->probe.page_count, 0);
+	if (children->read.expected.blocks) {
+		const struct storvsc_lun *dev = &children->read.expected;
+
+		if (error)
+			return (error);
+		if (dev->port || dev->path_id || dev->target_id || dev->lun >= HV_BOOT_SLOTS ||
+		    memcmp(&children->instance, &children->attached->instance, sizeof(children->instance)))
+			return (EIO);
+		return (boot_lun(children, &io, dev->lun, &reads, &pvd, NULL));
+	}
+	children->instance = children->attached->instance;
 	if (error)
 		goto done;
 	memset(io.data, 0xff, STORVSC_REPORT_LUNS_BYTES);
@@ -253,7 +288,7 @@ vms_boot_scsi(struct vms_children *children)
 		if (!(mask & ((uint64_t)1 << lun)))
 			continue;
 		tried++;
-		error = boot_lun(children, &io, lun, &reads, &pvd);
+		error = boot_lun(children, &io, lun, &reads, &pvd, first || fallback ? NULL : partial);
 		if (boot_stopped(stor, error))
 			goto done;
 		if (error && !first && !(fallback && error == ENXIO))

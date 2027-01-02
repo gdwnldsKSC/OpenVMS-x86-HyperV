@@ -10,6 +10,9 @@
 #include <adpdef.h>
 #include <busdef.h>
 #include <dcdef.h>
+#ifdef HV_BOOT_CONTACT
+#include <devdef.h>
+#endif
 #include <dyndef.h>
 #include <fkbdef.h>
 #include <spldef.h>
@@ -40,7 +43,7 @@ extern volatile unsigned int SMP$GL_ACTIVE_CPUS;
 
 struct hv_controller {
 #ifdef HV_BOOT_DIAG
-	/* The NOVECTOR binding never installs an ISR or enables disk I/O. */
+	/* The NOVECTOR binding never installs an ISR. */
 	BUSARRAYENTRY *probe_bae;
 	CRB *probe_crb;
 	IDB *probe_idb;
@@ -217,41 +220,16 @@ probe_valid(struct hv_controller *sc, IDB *idb, UCB *unit, unsigned stage)
 	return (valid);
 }
 
-/* A single VP 0 fork exercises the actual driver mappings. DIAG stops at
- * the read-only checks. Only CONTACT may attempt a message exchange. */
-void
-hv_preflight(int64 fr3, int64 fr4, FKB *fork)
+/* Allocate a fresh set of transport pages for each bounded transaction.
+ * Channel detach, UNLOAD, register restoration and page release must all
+ * finish before exposing a unit or returning any bytes to a caller. */
+static int
+probe_exchange(struct hv_controller *sc)
 {
-	struct hv_controller *sc = &hv_controller;
 	struct vmbus_transport *t = &sc->transport;
-	unsigned vp, n, unmasked = 0, polling = 0, configured = 0;
-	uint64_t va, gpa = 0, sint;
+	uint64_t va, gpa = 0;
 	int error, release = 0, probe = 0;
 
-	if (fork != &sc->fork || sc->probe_bae == NULL || !atomic_load_acq_32(&sc->busy))
-		return;
-	if (!probe_valid(sc, sc->probe_idb, sc->unit, 3))
-		goto out;
-	vp = HV_VMBUS_RDMSR(MSR_HV_VP_INDEX);
-#ifdef HV_BOOT_CONTACT
-	/* Permit a longer asynchronous reply wait only with a time bound. */
-	t->polls = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) ?
-	    32768 : CONTACT_POLLS;
-#endif
-	HV_TRACE(WORK, 1, vp, t->polls);
-	if (vp != 0)
-		goto out;
-	trace_host();
-	for (n = 0; n < 16; ++n) {
-		sint = HV_VMBUS_RDMSR(MSR_HV_SINT0 + n);
-		if (!(sint & MSR_HV_SINT_MASKED))
-			unmasked |= 1U << n;
-		if (sint & MSR_HV_SINT_POLLING)
-			polling |= 1U << n;
-		if (sint & (MSR_HV_SINT_VECTOR_MASK | MSR_HV_SINT_AUTOEOI))
-			configured |= 1U << n;
-	}
-	HV_TRACE(SOURCES, unmasked, polling, configured);
 	error = vmbus_dma_alloc(t);
 	HV_TRACE(DMA, error, 0, 0);
 	if (!error) {
@@ -265,7 +243,7 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 		}
 #ifdef HV_BOOT_CONTACT
 		if (!error) {
-			sc->probed = true;	/* Never repeat a live exchange. */
+			sc->probed = true;	/* Never repeat boot discovery. */
 			error = vmbus_boot_contact(&sc->platform, t, &sc->bus,
 			    &sc->children, va, gpa, SMP$GL_ACTIVE_CPUS);
 			trace_host();
@@ -279,16 +257,93 @@ hv_preflight(int64 fr3, int64 fr4, FKB *fork)
 		}
 	}
 	HV_TRACE(PROBED, error, probe, release);
-#ifdef HV_BOOT_CONTACT
-	/* No boot-time UCB may expose a host mapping. Commit only once the
-	 * channel, transport pages and register overlays have all gone. */
-	if (!error && !release && sc->probed && !sc->children.rings.vaddr &&
-	    !sc->children.probe.vaddr && !sc->children.channel.ch_vmbus &&
-	    probe_valid(sc, sc->probe_idb, sc->unit, 4))
-		hv_disk_snapshot(&sc->disks, sc->children.sampled);
-#endif
 	/* Never reuse a transport whose cleanup failed. */
 	sc->probed = sc->probed || !error || release != 0;
+#ifdef HV_BOOT_CONTACT
+	if (sc->children.read.expected.blocks)
+		HV_TRACE(QIO_READ, error, release, sc->children.read.bytes);
+#endif
+	return (release ? release : error);
+}
+
+#ifdef HV_BOOT_CONTACT
+void
+hv_boot_clear_block(void)
+{
+	memset(&hv_controller.children.read, 0, sizeof(hv_controller.children.read));
+}
+
+/* Serialized by the same IOLOCK8 as the preflight and QIO forks. Keep
+ * GPADL and transaction IDs across exchanges, never a live DMA mapping. */
+int
+hv_boot_read_block(struct hv_unit *unit, unsigned bytes, uint8_t **data)
+{
+	struct hv_controller *sc = &hv_controller;
+	struct hv_boot_read *read = &sc->children.read;
+
+	*data = NULL;
+	if (!hv_qio_ready() || hv_qio_target((UCB *)unit) != &sc->disks ||
+	    !unit->lun->blocks || !bytes || bytes > sizeof(read->data) ||
+	    !probe_valid(sc, sc->probe_idb, sc->unit, 5))
+		return (SS$_DEVOFFLINE);
+	hv_boot_clear_block();
+	read->expected = *unit->lun;
+	sc->transport.polls = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) ?
+	    32768 : CONTACT_POLLS;
+	if (probe_exchange(sc) || read->bytes != bytes || !hv_qio_ready() ||
+	    !probe_valid(sc, sc->probe_idb, sc->unit, 6) ||
+	    hv_qio_target((UCB *)unit) != &sc->disks) {
+		hv_boot_clear_block();
+		hv_disk_shutdown(&sc->disks);
+		return (SS$_DRVERR);
+	}
+	*data = read->data;
+	return (SS$_NORMAL);
+}
+#endif
+
+/* A single VP 0 fork exercises the actual driver mappings. DIAG stops at
+ * the read-only checks. Only CONTACT may attempt a message exchange. */
+void
+hv_preflight(int64 fr3, int64 fr4, FKB *fork)
+{
+	struct hv_controller *sc = &hv_controller;
+	unsigned vp, n, unmasked = 0, polling = 0, configured = 0;
+	uint64_t sint;
+	int error;
+
+	if (fork != &sc->fork || sc->probe_bae == NULL || !atomic_load_acq_32(&sc->busy))
+		return;
+	if (!probe_valid(sc, sc->probe_idb, sc->unit, 3))
+		goto out;
+	vp = HV_VMBUS_RDMSR(MSR_HV_VP_INDEX);
+#ifdef HV_BOOT_CONTACT
+	sc->transport.polls = (HV_VMBUS_CPUID(CPUID_LEAF_HV_FEATURES, 0) & HV_REF_COUNT_AVAILABLE) ?
+	    32768 : CONTACT_POLLS;
+#endif
+	HV_TRACE(WORK, 1, vp, sc->transport.polls);
+	if (vp != 0)
+		goto out;
+	trace_host();
+	for (n = 0; n < 16; ++n) {
+		sint = HV_VMBUS_RDMSR(MSR_HV_SINT0 + n);
+		if (!(sint & MSR_HV_SINT_MASKED))
+			unmasked |= 1U << n;
+		if (sint & MSR_HV_SINT_POLLING)
+			polling |= 1U << n;
+		if (sint & (MSR_HV_SINT_VECTOR_MASK | MSR_HV_SINT_AUTOEOI))
+			configured |= 1U << n;
+	}
+	HV_TRACE(SOURCES, unmasked, polling, configured);
+	error = probe_exchange(sc);
+#ifdef HV_BOOT_CONTACT
+	if (!error && sc->probed && !sc->children.rings.vaddr &&
+	    !sc->children.probe.vaddr && !sc->children.channel.ch_vmbus &&
+	    probe_valid(sc, sc->probe_idb, sc->unit, 4)) {
+		sc->disks.cpu = current_cpu();
+		hv_disk_snapshot(&sc->disks, sc->children.sampled);
+	}
+#endif
 out:
 	atomic_store_rel_32(&sc->busy, 0);
 }
@@ -647,8 +702,7 @@ hv_unitinit(IDB *idb, UCB *unit)
 #ifdef HV_BOOT_DIAG
 	if (sc->probe_bae != NULL) {
 #ifdef HV_BOOT_CONTACT
-		/* Nonzero executive units can arrive on either side of preflight.
-		 * They never own the controller fork or start another connection. */
+		/* Registration itself never owns the controller fork or starts I/O. */
 		if (unit != NULL && unit->ucb$w_unit != 0) {
 			int status = SS$_DEVOFFLINE;
 
@@ -732,6 +786,12 @@ hv_qio_target(UCB *ucb)
 {
 	struct hv_disks *set = &hv_controller.disks;
 
+#ifdef HV_BOOT_CONTACT
+	if (ucb->ucb$w_unit > HV_BOOT_SLOTS ||
+	    (ucb->ucb$l_devchar & (DEV$M_AVL | DEV$M_MNT | DEV$M_SWL | DEV$M_ODV)) !=
+	    (DEV$M_AVL | DEV$M_SWL))
+		return (NULL);
+#endif
 	if (!atomic_load_acq_32(&set->enabled) ||
 	    !ucb->ucb$v_online || ucb->ucb$v_power || ucb->ucb$v_tim ||
 	    ucb->ucb$b_devclass != DC$_DISK || ucb->ucb$b_flck != SPL$C_IOLOCK8 ||
@@ -747,5 +807,14 @@ hv_qio_ready(void)
 {
 	struct hv_controller *sc = &hv_controller;
 
+#ifdef HV_BOOT_CONTACT
+	return (atomic_load_acq_32(&sc->disks.enabled) && sc->probed && sc->probe_bae &&
+	    sc->disks.cpu == current_cpu() && SMP$GL_ACTIVE_CPUS == 1 &&
+	    !sc->transport.owner && !sc->transport.msg.vaddr && !sc->platform.transport &&
+	    !sc->bus.arg && !sc->bus.pending.bus && !sc->children.attached &&
+	    !sc->children.rings.vaddr && !sc->children.probe.vaddr &&
+	    !sc->children.channel.ch_vmbus && HV_VMBUS_RDMSR(MSR_HV_VP_INDEX) == 0);
+#else
 	return (sc->children.attached && sc->children.channel.ch_opened && worker_ready(sc));
+#endif
 }

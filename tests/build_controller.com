@@ -71,11 +71,23 @@ $ if p1 .eqs. "CONTACT"
 $ then
 $   define/user hv_test_retry_unit 1
 $   run [.tests.controller]controller_test.exe
+$   define/user hv_test_partial 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_partial_release 1
+$   run [.tests.controller]controller_test.exe
 $   define/user hv_test_contact_error 1
 $   run [.tests.controller]controller_test.exe
 $   define/user hv_test_release_error 1
 $   run [.tests.controller]controller_test.exe
 $   define/user hv_test_retained 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_read_error 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_read_release 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_read_retained 1
+$   run [.tests.controller]controller_test.exe
+$   define/user hv_test_short_read 1
 $   run [.tests.controller]controller_test.exe
 $   exit 1
 $ endif

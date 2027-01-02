@@ -85,6 +85,12 @@ struct vmbus_transport {
 	uint64_t reply_start;
 	unsigned reply_polls, offer_frames, offer_bytes;
 	bool reply_timed;
+	/* Separate from control replies. A close can finish before READ returns. */
+	struct {
+		uint64_t start, ticks, elapsed;
+		unsigned polls, limit, stop;
+		bool active, timed, tx_empty, event;
+	} data;
 #endif
 };
 
@@ -94,5 +100,9 @@ int vmbus_transport_connect(struct vmbus_softc *, struct vmbus_transport *);
 int vmbus_transport_disconnect(struct vmbus_softc *);
 int vmbus_transport_wait(void *);
 int vmbus_transport_wait_io(void *, bool (*)(void *), void *);
+#ifdef HV_BOOT_CONTACT
+void vmbus_read_begin(struct vmbus_transport *, bool);
+bool vmbus_read_end(struct vmbus_transport *, int);
+#endif
 
 #endif /* VMBUS_TRANSPORT_H */

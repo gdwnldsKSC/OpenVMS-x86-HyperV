@@ -55,6 +55,8 @@ struct hv_disks {
 int hv_disk_unit(struct hv_disks *, UCB *);
 #ifdef HV_BOOT_CONTACT
 void hv_disk_snapshot(struct hv_disks *, const struct storvsc_lun *);
+int hv_boot_read_block(struct hv_unit *, unsigned, uint8_t **);
+void hv_boot_clear_block(void);
 #endif
 int hv_disk_scan(struct hv_disks *, struct storvsc_softc *);
 void hv_disk_shutdown(struct hv_disks *);

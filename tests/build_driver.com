@@ -80,6 +80,8 @@ $ if diag then code = code + "HV_BOOT_TRACE|HV_PREFLIGHT|VMS_HYPERCALL_GPA|VMBUS
 $ if contact then code = code + "VMBUS_BOOT_CONTACT|VMBUS_MASKED_PROBE|VMBUS_MASKED_SETUP|HYPERCALL_PAGE_SETUP|HYPERCALL_DISABLE|"
 $ if contact then code = code + "VMBUS_CHAN_OPEN_BR|VMBUS_CHAN_CLOSE_DIRECT|HYPERV_DMA_RINGS|VMBUS_TRANSPORT_WAIT|"
 $ if contact then code = code + "VMS_BOOT_SCSI|HYPERV_DMA_IO|HV_DISK_SNAPSHOT|"
+$ if contact then code = code + "HV_BOOT_READ_BLOCK|HV_BOOT_CLEAR_BLOCK|"
+$ if contact then code = code + "VMBUS_READ_BEGIN|VMBUS_READ_END|"
 $ if diag then data = data + "HV_BOOT_FORMAT|HV_BOOT_IRQS|"
 $ printer = 0
 $ clow = 0
@@ -146,7 +148,7 @@ $! SYS$DOINIT may itself reference EXE$KPRINTF in an ordinary image.
 $ if diag .and. .not. printer then goto bad
 $ close mapfile
 $ if diag .and. (.not. contact) then write sys$output "PASS  HVD5 diagnostic console, resident preflight and trace data"
-$ if contact then write sys$output "PASS  HVD11 resident polling, SCSI read and offline disk routines"
+$ if contact then write sys$output "PASS  HVD13 resident polling, timed SCSI and read-only QIO routines"
 $ write sys$output "PASS  resident controller tables, callbacks, fork and transport"
 $ write sys$output "PASS  dedicated 8 KiB resident hypercall page"
 $ exit 1

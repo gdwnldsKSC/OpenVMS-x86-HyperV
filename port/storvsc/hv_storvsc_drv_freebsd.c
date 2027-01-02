@@ -512,7 +512,11 @@ static int
 storvsc_abort_io(struct storvsc_softc *sc, int error)
 {
 	sc->vmstor_proto_version = VMSTOR_INVALID_PROTOCOL_VERSION;
+#ifndef HV_BOOT_CONTACT
+	/* The diagnostic must see any removal notice until it decides
+	 * whether a completed sibling read can survive this timeout. */
 	sc->hs_rescan = 0;
+#endif
 	if (vmbus_chan_close_direct(sc->hs_chan) != 0)
 		return (EISCONN);
 	return (error);

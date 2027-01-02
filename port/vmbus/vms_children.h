@@ -11,6 +11,14 @@
 #ifdef HV_BOOT_CONTACT
 /* The diagnostic configuration reserves HVA1 and HVA2 after HVA0. */
 #define HV_BOOT_SLOTS 2
+
+/* The serialized VP 0 fork owns this result. No DMA address, IRP or
+ * caller pointer survives a diagnostic exchange. */
+struct hv_boot_read {
+	struct storvsc_lun expected;	/* Nonzero blocks select a targeted read. */
+	uint8_t data[VMBUS_PAGE_SIZE];
+	unsigned bytes;
+};
 #endif
 
 /* One resident inventory and one active primary on the VP 0 transport.
@@ -22,6 +30,8 @@ struct vms_children {
 #ifdef HV_BOOT_CONTACT
 	struct hyperv_dma probe;	/* Owned until confirmed channel teardown. */
 	struct storvsc_lun sampled[HV_BOOT_SLOTS];	/* Geometry only, no DMA pointers. */
+	struct hyperv_guid instance;
+	struct hv_boot_read read;
 #endif
 	struct storvsc_softc storage;
 	const struct vmbus_child *attached;
@@ -31,7 +41,7 @@ struct vms_children {
  * EISCONN retains the mapping and requires a later teardown attempt. */
 int vms_children_attach(struct vms_children *, struct vmbus_transport *);
 #ifdef HV_BOOT_CONTACT
-int vms_boot_scsi(struct vms_children *);
+int vms_boot_scsi(struct vms_children *, bool *);
 #endif
 /* Serialized VP 0 worker, with disk I/O stopped. Reopen the same primary
  * on the connected bus. Keep all mappings resident on every failure. */

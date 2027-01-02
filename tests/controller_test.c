@@ -69,7 +69,16 @@ void test_diag_qio(struct hv_unit *);
 #ifdef HV_BOOT_CONTACT
 volatile unsigned int SMP$GL_ACTIVE_CPUS = 1;
 static unsigned contacts, releases;
-static bool contact_error, release_error, retained;
+static bool contact_error, release_error, retained, short_read;
+static bool partial;
+void test_contact_qio(struct hv_unit *, const unsigned *, bool);
+
+void
+check_contact_copy(void)
+{
+	CHECK(contacts > 1 && frees == contacts && releases == contacts);
+	CHECK(!contact_error && !release_error && !retained && !short_read);
+}
 #endif
 void test_flush_loss(struct hv_unit *);
 void test_recovery(struct hv_unit *);
@@ -221,26 +230,48 @@ HV_VMBUS_CPUID(uint32_t leaf, uint32_t reg)
 }
 
 /* The separate contact test checks the wire exchange. Here the controller
- * receives two complete samples while the executive supplies real UCBs. */
+ * receives the verified samples, then one fresh contact per admitted read. */
 int
 vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
     struct vmbus_softc *bus, struct vms_children *children, uint64_t va,
     uint64_t gpa, unsigned cpus)
 {
-	struct storvsc_lun *sample = children->sampled;
+	struct hv_boot_read *read = &children->read;
 
-	CHECK(preflight && !contacts++ && !vp && cpus == 1);
+	CHECK(preflight && !vp && cpus == 1 && contacts == frees);
+	CHECK(++contacts == allocations && mappings == contacts && probes == contacts);
 	CHECK(va == 0x2000 && gpa == 0x4000 && t->msg.vaddr == t && t->polls == 32768);
 	CHECK(!t->owner && !p->transport && !bus->arg && !t->intr && !t->hypercall);
-	CHECK(((UCB *)&slots[1])->ucb$b_devclass == DC$_MISC && !hv_qio_ready());
-	sample[0].lun = 0;
-	sample[0].block_size = 512;
-	sample[0].blocks = 0x100001234ULL;
-	sample[1].lun = 1;
-	sample[1].type = 5;
-	sample[1].block_size = 2048;
-	sample[1].blocks = 1024;
-	/* Even valid data must remain unpublished if a later step fails. */
+	if (contacts == 1) {
+		struct storvsc_lun *sample = children->sampled;
+
+		CHECK(!read->expected.blocks && !hv_qio_ready());
+		CHECK(((UCB *)&slots[1])->ucb$b_devclass == DC$_MISC);
+		sample[0].lun = 0;
+		sample[0].block_size = 512;
+		sample[0].blocks = 0x100001234ULL;
+		if (!partial) {
+			sample[1].lun = 1;
+			sample[1].type = 5;
+			sample[1].block_size = 2048;
+			sample[1].blocks = 1024;
+		}
+	} else {
+		const struct storvsc_lun *dev = &read->expected;
+		unsigned i, lbn = dev->lun ? 64 : 0;
+
+		CHECK(contacts <= 3 && dev->lun == contacts - 2);
+		CHECK(!dev->port && !dev->target_id && !dev->path_id);
+		CHECK(dev->type == (dev->lun ? 5 : 0));
+		CHECK(dev->blocks == (dev->lun ? 1024 : 0x100001234ULL));
+		CHECK(dev->block_size == (dev->lun ? 2048 : 512));
+		CHECK(((UCB *)&slots[1 + dev->lun])->ucb$v_valid);
+		CHECK(!read->bytes);
+		read->bytes = dev->block_size - short_read;
+		for (i = 0; i < read->bytes; ++i)
+			read->data[i] = (uint8_t)(dev->lun * 13 + lbn + (i >> 9) + i);
+	}
+	/* Neither geometry nor data may escape if the contact fails. */
 	if (retained) {
 		p->transport = t;
 		t->owner = bus;
@@ -255,8 +286,9 @@ vmbus_dma_free(struct vmbus_transport *t)
 {
 	CHECK(t->owner == NULL && t->msg.vaddr && stops == starts);
 #ifdef HV_BOOT_CONTACT
-	CHECK(!retained && !releases++ && contacts == 1);
-	CHECK(((UCB *)&slots[1])->ucb$b_devclass == DC$_MISC && !slots[1].disk.ucb$q_maxblock_64);
+	CHECK(!retained && ++releases == contacts);
+	if (contacts == 1)
+		CHECK(((UCB *)&slots[1])->ucb$b_devclass == DC$_MISC && !slots[1].disk.ucb$q_maxblock_64);
 	if (release_error)
 		return (EIO);
 #endif
@@ -330,9 +362,10 @@ check_snapshot(unsigned n, bool bound)
 	const struct storvsc_lun *dev = disk->lun;
 
 	CHECK(u->ucb$w_unit == n && u->ucb$l_crb == &crb && u->ucb$l_ddb == &ddb);
-	CHECK(!u->ucb$v_online && !u->ucb$v_valid && !hv_qio_ready());
-	CHECK(!(u->ucb$l_devchar & (DEV$M_MNT | DEV$M_AVL | DEV$M_ODV)));
-	CHECK(!hv_qio_target(u) && !pending);
+	CHECK(!!u->ucb$v_online == bound && !u->ucb$v_valid && !pending);
+	CHECK(!!(u->ucb$l_devchar & DEV$M_AVL) == bound);
+	CHECK(!(u->ucb$l_devchar & (DEV$M_MNT | DEV$M_ODV)));
+	CHECK((hv_qio_target(u) != NULL) == bound);
 	if (!bound) {
 		CHECK(u->ucb$b_devclass == DC$_MISC && !dev && !disk->disk.ucb$q_maxblock_64);
 		return;
@@ -343,7 +376,44 @@ check_snapshot(unsigned n, bool bound)
 	CHECK(dev->type == (n == 1 ? 0 : 5) && dev->block_size == (n == 1 ? 512 : 2048));
 	CHECK(disk->disk.ucb$q_maxblock_64 == (n == 1 ? 0x100001234ULL : 4096));
 	CHECK(driver$ddt.ddt$ps_unitinit_2(&idb, u) & 1);
-	CHECK(disk->lun == dev && !u->ucb$v_online && !hv_qio_target(u));
+	CHECK(disk->lun == dev && u->ucb$v_online && hv_qio_target(u));
+}
+
+static void
+check_partial(bool bound)
+{
+	struct hv_unit *disk = &slots[1];
+	UCB *u = (UCB *)disk;
+	struct hv_disks *set = hv_qio_target(u);
+	uint8_t *data;
+	unsigned i;
+
+	/* Neither the controller nor the late DVD may route to the disk. */
+	hot_offline(&slots[0]);
+	hot_offline(&slots[2]);
+	CHECK(!hv_disk_owner(&unit) && !hv_disk_owner((UCB *)&slots[2]));
+	CHECK(contacts == 1 && releases == 1);
+	if (!bound) {
+		hot_offline(disk);
+		CHECK(!set && !hv_disk_owner(u) && !frees && release_error);
+		puts("PASS  page release failure withholds the partial disk sample");
+		return;
+	}
+	CHECK(set && set->enabled && set->cpu && !set->storage);
+	CHECK(set->slot[0].present && disk->lun == &set->slot[0].lun);
+	CHECK(!set->slot[1].present && !set->slot[1].lun.blocks);
+	/* Model the local PACKACK and exercise the same read as the QIO fork. */
+	u->ucb$v_valid = 1;
+	CHECK(hv_boot_read_block(disk, 512, &data) == SS$_NORMAL && data);
+	CHECK(contacts == 2 && frees == 2 && releases == 2);
+	for (i = 0; i < 512; ++i)
+		CHECK(data[i] == (uint8_t)i);
+	hv_boot_clear_block();
+	hv_disk_release(disk);
+	CHECK(hv_qio_ready() && !pending && queued == 1);
+	check_snapshot(1, true);
+	check_snapshot(2, false);
+	puts("PASS  partial discovery admits HVA1 reads and keeps HVA0 and HVA2 offline");
 }
 
 static void
@@ -355,11 +425,13 @@ test_contact_units(VEC *vec)
 	UCB *test;
 	UCB *early = (UCB *)&slots[1];
 	bool retry = getenv("HV_TEST_RETRY_UNIT") != NULL;
+	bool partial_release = getenv("HV_TEST_PARTIAL_RELEASE") != NULL;
 	bool bound;
 
 	preflight = true;
+	partial = partial_release || getenv("HV_TEST_PARTIAL") != NULL;
 	contact_error = getenv("HV_TEST_CONTACT_ERROR") != NULL;
-	release_error = getenv("HV_TEST_RELEASE_ERROR") != NULL;
+	release_error = partial_release || getenv("HV_TEST_RELEASE_ERROR") != NULL;
 	retained = getenv("HV_TEST_RETAINED") != NULL;
 	bound = !contact_error && !release_error && !retained;
 
@@ -420,19 +492,32 @@ test_contact_units(VEC *vec)
 	check_snapshot(1, bound);
 	/* HVA2 arrives after release. Only a successful scan can describe it. */
 	register_disk(2);
-	check_snapshot(2, bound);
+	check_snapshot(2, bound && !partial);
 	CHECK(!(hv_unitinit(&idb, test) & 1) && !duplicate.lun);
 	CHECK(hv_unitinit(&idb, &unit) & 1);
 	CHECK(!pending && queued == 1 && !starts && !requests && !unit.ucb$v_online);
 	CHECK(!idb.idb$ps_auxstruc && !vec->vec$ps_isr_pd && !vec->vec$ps_isr_code);
 	CHECK(!bae->busarray$ps_crb && !bae->busarray$v_int_enabled);
 	CHECK(bae->busarray$l_ivec == 0xde && bae->busarray$l_scb_offset == 0x15e0);
-	CHECK((uint32_t)idb.idb$l_vector == UINT32_MAX && !hv_qio_ready());
-	if (retry)
-		puts("PASS  delayed unit retry binds the original sample without a new probe");
-	else if (bound)
-		puts("PASS  NOVECTOR early disk and late DVD geometry, offline and write locked");
-	else if (retained)
+	CHECK((uint32_t)idb.idb$l_vector == UINT32_MAX && hv_qio_ready() == bound);
+	CHECK(!hv_qio_target(&unit));
+	if (partial)
+		check_partial(bound);
+	else if (bound) {
+		if (retry)
+			puts("PASS  delayed unit retry binds the original sample without a new probe");
+		else
+			puts("PASS  NOVECTOR early disk and late DVD online and write locked");
+		contact_error = getenv("HV_TEST_READ_ERROR") != NULL;
+		release_error = getenv("HV_TEST_READ_RELEASE") != NULL;
+		retained = getenv("HV_TEST_READ_RETAINED") != NULL;
+		short_read = getenv("HV_TEST_SHORT_READ") != NULL;
+		test_contact_qio(slots, &contacts, contact_error || release_error || retained || short_read);
+		CHECK(allocations == contacts && mappings == contacts);
+		CHECK(releases == contacts - retained && frees == releases - release_error);
+		CHECK(!pending && queued == 1 && !starts && !requests && !unit.ucb$v_online);
+		CHECK(!idb.idb$ps_auxstruc && !bae->busarray$v_int_enabled);
+	} else if (retained)
 		puts("PASS  retained transport prevents unit publication and reuse");
 	else if (release_error)
 		puts("PASS  failed page release prevents unit publication");

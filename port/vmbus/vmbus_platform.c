@@ -10,16 +10,21 @@
 #ifdef HV_BOOT_CONTACT
 #include "vms_children.h"
 
-/* One diagnostic exchange on the NOVECTOR path without interrupt delivery. */
+/* One bounded NOVECTOR exchange per discovery or requested block read. */
 int
 vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
     struct vmbus_softc *bus, struct vms_children *children, uint64_t va,
     uint64_t gpa, unsigned cpus)
 {
-	int error, restore, unload, detach = 0;
+	int error, restore, unload = EISCONN, detach = 0;
+	bool reading, partial = false;
 
 	if (p == NULL || t == NULL || bus == NULL || children == NULL || !t->polls)
 		return (EINVAL);
+	reading = children->read.expected.blocks != 0;
+	children->read.bytes = 0;
+	if (reading)
+		memset(children->read.data, 0, sizeof(children->read.data));
 	if (cpus != 1 || p->transport != NULL || p->hc.hc_addr ||
 	    children->channel.ch_vmbus != NULL || children->rings.vaddr != NULL ||
 	    children->probe.vaddr != NULL ||
@@ -36,7 +41,8 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 	if (error)
 		return (error);
 
-	memset(children->sampled, 0, sizeof(children->sampled));
+	if (!reading)
+		memset(children->sampled, 0, sizeof(children->sampled));
 	p->transport = t;
 	error = hypercall_page_setup(&p->hc, va, gpa, HV_CONTACT_ID);
 	if (!error && (!p->hc.hc_id_owned || p->hc.hc_borrowed))
@@ -62,7 +68,9 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 			error = vms_children_attach(children, t);
 			HV_TRACE(STORAGE_OPEN, chan->ch_opened, chan->ch_bufring_gpadl != 0, error);
 			if (!error && children->attached != NULL)
-				error = vms_boot_scsi(children);
+				error = vms_boot_scsi(children, &partial);
+			if (!error && reading && !children->read.bytes)
+				error = ENXIO;
 			/* A failed rollback may already have posted a teardown.
 			 * Retain the live channel rather than posting it twice. */
 			if (error == EISCONN && (chan->ch_opened || chan->ch_bufring_gpadl))
@@ -79,8 +87,23 @@ vmbus_boot_contact(struct vmbus_platform *p, struct vmbus_transport *t,
 	}
 	restore = t->owner ? EISCONN : vmbus_platform_stop(p);
 	HV_TRACE(RESTORE, restore, p->transport != NULL, hv_boot_irqs);
-	if (error || restore)
-		memset(children->sampled, 0, sizeof(children->sampled));
+	/* A failed DVD read cannot publish the DVD. Preserve the completed
+	 * disk sample only after all teardown acknowledgements. The controller
+	 * still requires successful page release and a valid route. */
+	if (partial && !reading && error == ETIMEDOUT && !detach && !unload &&
+	    !restore && !t->owner && !p->transport && !children->channel.ch_opened &&
+	    !children->channel.ch_bufring_gpadl && !children->channel.ch_vmbus &&
+	    !children->rings.vaddr && !children->probe.vaddr) {
+		HV_TRACE(PARTIAL, 1, 1, error);
+		error = 0;
+	}
+	if (error || restore) {
+		if (reading) {
+			children->read.bytes = 0;
+			memset(children->read.data, 0, sizeof(children->read.data));
+		} else
+			memset(children->sampled, 0, sizeof(children->sampled));
+	}
 	return (restore ? EISCONN : error);
 }
 #endif

@@ -36,6 +36,37 @@
 #include "hyperv_machdep.h"
 #include "vms_boot.h"
 #define REPLY_TICKS 250000ULL	/* 25 ms at 100 ns per tick */
+#define DVD_TICKS 1000000ULL	/* 100 ms, only for timed optical READ(10) */
+#define DVD_MAX_POLLS 131072U
+
+/* Keep one budget for the whole READ, including any interleaved bus
+ * notifications. A frozen or unavailable counter cannot stall the fork. */
+void
+vmbus_read_begin(struct vmbus_transport *t, bool dvd)
+{
+	memset(&t->data, 0, sizeof(t->data));
+	t->data.timed = t->reply_timed;
+	t->data.ticks = dvd ? DVD_TICKS : REPLY_TICKS;
+	t->data.limit = t->polls;
+	if (dvd && t->data.timed)
+		t->data.limit = t->polls > DVD_MAX_POLLS / 4 ? DVD_MAX_POLLS : 4 * t->polls;
+	t->data.start = t->data.timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
+	t->data.active = true;
+}
+
+bool
+vmbus_read_end(struct vmbus_transport *t, int error)
+{
+	t->data.active = false;
+	/* A local timeout freezes the counters before the close/GPADL wait.
+	 * An immediate completion can bypass the empty-ring waiter altogether. */
+	if (!t->data.stop && t->data.timed)
+		t->data.elapsed = HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - t->data.start;
+	HV_TRACE(DATA_WAIT, error, t->data.polls, t->data.elapsed / 10);
+	if (t->data.stop)
+		HV_TRACE(DATA_LIMIT, t->data.stop, t->data.tx_empty, t->data.event);
+	return (t->data.stop != 0 && error == ETIMEDOUT);
+}
 
 static void
 begin_replies(struct vmbus_transport *t)
@@ -265,15 +296,20 @@ vmbus_transport_wait_io(void *channel, bool (*cancelled)(void *), void *arg)
 	t = chan->ch_vmbus->arg;
 #ifdef HV_BOOT_CONTACT
 	/* Bound each initialization completion even if EOM polls are slow. */
-	start = t->reply_timed ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
+	start = t->reply_timed && !t->data.active ? HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) : 0;
 #endif
 	flags = (uint32_t *)t->event.vaddr +
 	    VMBUS_SINT_MESSAGE * VMBUS_EVTFLAGS_SIZE / sizeof(*flags) + chan->ch_id / 32;
 	mask = 1U << (chan->ch_id % 32);
 	left = t->polls;
 	for (;;) {
-		if (*flags & mask)
+		if (*flags & mask) {
+#ifdef HV_BOOT_CONTACT
+			if (t->data.active)
+				t->data.event = true;
+#endif
 			vmbus_clear_bits(flags, mask);
+		}
 		if (!vmbus_rxbr_empty(&chan->ch_rxbr)) {
 			if (t->intr != NULL)
 				vmbus_clear_bits(&t->intr->pending, VMBUS_INTR_CHANNEL);
@@ -286,6 +322,18 @@ vmbus_transport_wait_io(void *channel, bool (*cancelled)(void *), void *arg)
 		if (chan->ch_signal_error != 0)
 			return (chan->ch_signal_error);
 #ifdef HV_BOOT_CONTACT
+		if (t->data.active) {
+			if (t->data.timed && (!(t->data.polls & 31) || t->data.polls >= t->data.limit))
+				t->data.elapsed = HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - t->data.start;
+			if (t->data.elapsed >= t->data.ticks || t->data.polls >= t->data.limit) {
+				t->data.stop = t->data.elapsed >= t->data.ticks ? 1 : 2;
+				t->data.tx_empty = vmbus_txbr_empty(&chan->ch_txbr);
+				return (ETIMEDOUT);
+			}
+			t->data.polls++;
+			vmbus_intr_wait(t, VMBUS_INTR_CHANNEL);
+			continue;
+		}
 		if (t->reply_timed && !((t->polls - left) & 31) &&
 		    HV_VMBUS_RDMSR(MSR_HV_TIME_REF_COUNT) - start >= REPLY_TICKS)
 			return (ETIMEDOUT);

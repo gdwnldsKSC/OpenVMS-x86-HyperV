@@ -147,8 +147,8 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 	unit = slot->unit;
 	ucb = (UCB *)unit;
 #ifdef HV_BOOT_CONTACT
-	/* A late unit sees only the geometry from the completed probe. */
-	if (set->storage || set->cpu || atomic_load_acq_32(&set->enabled) ||
+	/* A late unit may issue a bounded read after the probe has detached. */
+	if (set->storage || !set->cpu || !atomic_load_acq_32(&set->enabled) ||
 	    !slot->present || unit == NULL || unit->lun != NULL)
 		return;
 	if (!available(set, ucb, 1 + (slot - set->slot)) ||
@@ -157,9 +157,9 @@ arrive(struct hv_disks *set, struct hv_slot *slot, unsigned flag)
 		vmbus_clear_bits(&slot->state, UNIT_PRESENT);
 		return;
 	}
-	describe(set, slot);
+	publish(set, slot);
 	HV_TRACE(NATIVE_DISK, ucb->ucb$w_unit, unit->lun->type, unit->lun->block_size);
-	HV_TRACE(NATIVE_FLAGS, !ucb->ucb$v_online && !ucb->ucb$v_valid,
+	HV_TRACE(NATIVE_FLAGS, !ucb->ucb$v_online,
 	    !!(ucb->ucb$l_devchar & DEV$M_SWL), !!(ucb->ucb$l_devchar & DEV$M_AVL));
 #else
 	/* Preserve a late UCB for the next inventory while offline. */
@@ -186,15 +186,11 @@ hv_disk_unit(struct hv_disks *set, UCB *ucb)
 		return (SS$_DEVOFFLINE);
 	slot = &set->slot[n - 1];
 #ifdef HV_BOOT_CONTACT
-	if (n > HV_BOOT_SLOTS || !available(set, ucb, n) ||
-	    ucb->ucb$b_flck != SPL$C_IOLOCK8)
+	if (n > HV_BOOT_SLOTS || ucb->ucb$b_flck != SPL$C_IOLOCK8)
 		return (SS$_DEVOFFLINE);
 	if (slot->unit == unit && unit->lun != NULL)
-		return (unit->lun == &slot->lun && slot->present &&
-		    ucb->ucb$b_devclass == DC$_DISK &&
-		    (ucb->ucb$l_devchar & (DEV$M_SWL | DEV$M_ODV)) == DEV$M_SWL ?
-		    SS$_NORMAL : SS$_DEVOFFLINE);
-	if (ucb->ucb$b_devclass != DC$_MISC)
+		return (hv_qio_target(ucb) == set ? SS$_NORMAL : SS$_DEVOFFLINE);
+	if (!available(set, ucb, n) || ucb->ucb$b_devclass != DC$_MISC)
 		return (SS$_DEVOFFLINE);
 #else
 	if (ucb->ucb$v_online || (slot->unit == unit && unit->lun != NULL))
@@ -431,7 +427,7 @@ hv_disk_snapshot(struct hv_disks *set, const struct storvsc_lun *sampled)
 {
 	unsigned i, count = 0, bound = 0;
 
-	if (set->storage || set->cpu || atomic_load_acq_32(&set->enabled))
+	if (set->storage || !set->cpu || atomic_load_acq_32(&set->enabled))
 		return;
 	set->max_transfer = VMBUS_PAGE_SIZE;
 	for (i = 0; i < HV_BOOT_SLOTS; ++i) {
@@ -446,6 +442,7 @@ hv_disk_snapshot(struct hv_disks *set, const struct storvsc_lun *sampled)
 			continue;
 		slot->lun = *dev;
 		slot->present = true;
+		atomic_store_rel_32(&set->enabled, 1);
 		count++;
 		arrive(set, slot, LUN_PRESENT);
 		if (slot->unit && slot->unit->lun == &slot->lun)
