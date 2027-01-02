@@ -31,7 +31,6 @@
 #include "vmbus_chanvar.h"
 #include "hyperv_busdma.h"
 
-#define VMBUS_SINT_MESSAGE		2
 #define HYPERCALL_INSUFFICIENT_BUFFERS	0x0013
 
 /*

@@ -78,8 +78,6 @@ begin_replies(struct vmbus_transport *t)
 }
 #endif
 
-#define VMBUS_CONNID_MESSAGE	1
-
 /* Require channel-specific SynIC events and acknowledged unload (Win8.1+). */
 static const uint32_t vmbus_version[] = {
 	VMBUS_VERSION_WIN10,

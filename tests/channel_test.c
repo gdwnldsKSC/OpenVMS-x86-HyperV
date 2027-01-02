@@ -1,9 +1,47 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026, gdwnldsKSC
  */
+#include "vmbus_var.h"
 #include "channel_peer.h"
 
 static const uint8_t user_data[] = { 7, 0, 9, 1, 2 };
+
+static void
+test_management(void)
+{
+	struct vmbus_softc sc = { 0 };
+	struct vmbus_channel ch = { 0 };
+	struct peer host = { 0 };
+	struct vmbus_msghc *mh;
+	uint8_t *data;
+
+	sc.arg = &host;
+	sc.post = post_message;
+	sc.receive = receive_message;
+	CHECK(vmbus_msghc_get(&sc, VMBUS_MSG_DSIZE_MAX + 1) == NULL);
+	mh = vmbus_msghc_get(&sc, VMBUS_MSG_DSIZE_MAX);
+	CHECK(mh != NULL);
+	data = vmbus_msghc_dataptr(mh);
+	data[0] = data[VMBUS_MSG_DSIZE_MAX - 1] = 0xa5;
+	/* The pending transaction alone must exclude a new offer scan. */
+	CHECK(vmbus_msghc_get(&sc, 8) == NULL);
+	CHECK(vmbus_scan(&sc, &storage, &ch) == EBUSY);
+	CHECK(!host.trace[0] && !ch.ch_vmbus && sc.pending.bus == &sc);
+	CHECK(data[0] == 0xa5 && data[VMBUS_MSG_DSIZE_MAX - 1] == 0xa5);
+	vmbus_msghc_put(&sc, mh);
+	mh = vmbus_msghc_get(&sc, VMBUS_MSG_DSIZE_MAX);
+	CHECK(mh != NULL);
+	data = vmbus_msghc_dataptr(mh);
+	CHECK(!data[0] && !data[VMBUS_MSG_DSIZE_MAX - 1]);
+	vmbus_msghc_put(&sc, mh);
+	CHECK(!sc.pending.bus);
+
+	sc.vmbus_gpadl = UINT32_MAX;
+	CHECK(vmbus_gpadl_alloc(&sc) == UINT32_MAX);
+	CHECK(vmbus_gpadl_alloc(&sc) == 1);
+	CHECK(vmbus_gpadl_alloc(&sc) == 2);
+	puts("PASS  management transaction ownership, request reuse and GPADL rollover");
+}
 
 static void
 unexpected_event(struct vmbus_channel *ch)
@@ -211,6 +249,7 @@ main(void)
 	uint64_t pfns[55];
 	unsigned i;
 
+	test_management();
 	exercise(4, NO_PRIMARY, ENOENT, "Q");
 	exercise(4, SHORT_OFFER, EIO, "Q");
 	exercise(4, BAD_ID, EINVAL, "Q");

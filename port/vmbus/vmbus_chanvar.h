@@ -23,54 +23,146 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-/* FreeBSD vmbus_chanvar.h and vmbus_var.h, OpenVMS primary channel. */
-#ifndef VMBUS_CHANVAR_H
-#define VMBUS_CHANVAR_H
 
+#ifndef _VMBUS_CHANVAR_H_
+#define _VMBUS_CHANVAR_H_
+
+#ifdef __VMS
+#include "vmbus_var.h"
 #include "vmbus_brvar.h"
+#else
+#include <sys/param.h>
+#include <sys/callout.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/queue.h>
+#include <sys/sysctl.h>
+#include <sys/sx.h>
+#include <sys/taskqueue.h>
 
-/* One outstanding request, possibly followed by GPADL continuations. */
-struct vmbus_msghc {
-	struct vmbus_softc *bus;
-	struct vmbus_message request;
-	struct vmbus_message response;
-	uint32_t expected;
-	uint32_t chanid;
-	uint32_t id;
-	int error;
-};
-
-/*
- * One caller on an already connected bus. post consumes the payload before
- * returning and reports errors only for messages it did not accept.
- * receive must return a single channel message or a bounded wait error.
- * Start with zeroed objects. Drain stale replies after an aborted exchange
- * before starting another scan or reusing the channel's open ID.
- */
-struct vmbus_softc {
-	void *arg;
-	int (*post)(void *, const void *, size_t);
-	int (*receive)(void *, struct vmbus_message *);
-	void (*signal)(struct vmbus_channel *);
-	void (*opened)(struct vmbus_channel *);
-	struct vmbus_channel *primary;
-	volatile uint32_t event_id;	/* ISR uses the ID, never a channel pointer */
-	uint32_t vmbus_gpadl;
-	struct vmbus_msghc pending;
-};
+#include <dev/hyperv/include/hyperv.h>
+#include <dev/hyperv/include/vmbus.h>
+#include <dev/hyperv/vmbus/vmbus_brvar.h>
+#endif
 
 struct vmbus_channel {
+#ifndef __VMS
+	/*
+	 * NOTE:
+	 * Fields before ch_txbr are only accessed on this channel's
+	 * target CPU.
+	 */
+	uint32_t			ch_flags;	/* VMBUS_CHAN_FLAG_ */
+	int				ch_poll_flags;	/* callout flags */
+
+#endif
+	/*
+	 * RX bufring; immediately following ch_txbr.
+	 */
 	struct vmbus_rxbr		ch_rxbr;
+
+#ifndef __VMS
+	struct taskqueue		*ch_tq;
+	struct task			ch_task;
+	struct task			ch_poll_task;
+	sbintime_t			ch_poll_intvl;
+	struct callout			ch_poll_timeo;
+#endif
 	vmbus_chan_callback_t		ch_cb;
 	void				*ch_cbarg;
+
+#ifdef __VMS
 	struct vmbus_txbr		ch_txbr;
+#else
+	/*
+	 * TX bufring; at the beginning of ch_bufring.
+	 *
+	 * NOTE:
+	 * Put TX bufring and the following MNF/evtflag to a new
+	 * cacheline, since they will be accessed on all CPUs by
+	 * locking ch_txbr first.
+	 *
+	 * XXX
+	 * TX bufring and following MNF/evtflags do _not_ fit in
+	 * one 64B cacheline.
+	 */
+	struct vmbus_txbr		ch_txbr __aligned(CACHE_LINE_SIZE);
+	uint32_t			ch_txflags;	/* VMBUS_CHAN_TXF_ */
+
+	/*
+	 * These are based on the vmbus_chanmsg_choffer.chm_montrig.
+	 * Save it here for easy access.
+	 */
+	uint32_t			ch_montrig_mask;/* MNF trig mask */
+	volatile uint32_t		*ch_montrig;	/* MNF trigger loc. */
+
+	/*
+	 * These are based on the vmbus_chanmsg_choffer.chm_chanid.
+	 * Save it here for easy access.
+	 */
+	u_long				ch_evtflag_mask;/* event flag */
+	volatile u_long			*ch_evtflag;	/* event flag loc. */
+
+	/*
+	 * Rarely used fields.
+	 */
+
+	struct hyperv_mon_param		*ch_monprm;
+
+#endif /* __VMS */
 	uint32_t			ch_id;		/* channel id */
+#ifndef __VMS
+	device_t			ch_dev;
+#endif
 	struct vmbus_softc		*ch_vmbus;
+#ifndef __VMS
+
+	int				ch_cpuid;	/* owner cpu */
+	/*
+	 * Virtual cpuid for ch_cpuid; it is used to communicate cpuid
+	 * related information w/ Hyper-V.  If MSR_HV_VP_INDEX does not
+	 * exist, ch_vcpuid will always be 0 for compatibility.
+	 */
+#endif
 	uint32_t			ch_vcpuid;
+#ifndef __VMS
+
+	/*
+	 * If this is a primary channel, ch_subchan* fields
+	 * contain sub-channels belonging to this primary
+	 * channel.
+	 */
+	struct mtx			ch_subchan_lock;
+	TAILQ_HEAD(, vmbus_channel)	ch_subchans;
+	int				ch_subchan_cnt;
+
+	/* If this is a sub-channel */
+	TAILQ_ENTRY(vmbus_channel)	ch_sublink;	/* sub-channel link */
+	struct vmbus_channel		*ch_prichan;	/* owner primary chan */
+
+	void				*ch_bufring;	/* TX+RX bufrings */
+	size_t				ch_bufring_size;
+#endif
 	uint32_t			ch_bufring_gpadl;
+#ifndef __VMS
+
+	struct task			ch_attach_task;	/* run in ch_mgmt_tq */
+	struct task			ch_detach_task;	/* run in ch_mgmt_tq */
+	struct taskqueue		*ch_mgmt_tq;
+
+	/* If this is a primary channel */
+	TAILQ_ENTRY(vmbus_channel)	ch_prilink;	/* primary chan link */
+
+	TAILQ_ENTRY(vmbus_channel)	ch_link;	/* channel link */
+#endif
 	uint32_t			ch_subidx;	/* subchan index */
+#ifndef __VMS
+	volatile uint32_t		ch_stflags;	/* atomic-op */
+							/* VMBUS_CHAN_ST_ */
+#endif
 	struct hyperv_guid		ch_guid_type;
 	struct hyperv_guid		ch_guid_inst;
+#ifdef __VMS
 	uint32_t			ch_connid;
 	uint8_t				ch_montrig;
 	bool				ch_has_mnf;
@@ -78,41 +170,61 @@ struct vmbus_channel {
 	bool				ch_opened;
 	unsigned			tx_events, rx_events;
 };
+#else
 
-/* One child per primary offer, identified by class and instance together.
- * Keep the inventory off the driver stack. Channel zero is reserved. */
-struct vmbus_child {
-	struct hyperv_guid type, instance;
-	uint32_t id;
-};
+	struct sx			ch_orphan_lock;
+	struct vmbus_xact_ctx		*ch_orphan_xact;
 
-struct vmbus_inventory {
-	unsigned count, subchannels;
-	bool complete;
-	struct vmbus_child child[VMBUS_CHAN_MAX - 1];
-};
+	int				ch_refs;
 
-/* Enumerate all devices and select the first requested primary. ENOENT
- * with complete set is a successful scan without a matching driver. */
-int vmbus_enumerate(struct vmbus_softc *, const struct hyperv_guid *,
-    struct vmbus_channel *, struct vmbus_inventory *);
-int vmbus_scan(struct vmbus_softc *, const struct hyperv_guid *,
-    struct vmbus_channel *);
+	/*
+	 * These are for HyperV socket channel only
+	 */
+	bool				ch_is_hvs;
+	uint8_t				ch_hvs_conn_from_host;
+
+	struct sysctl_ctx_list		ch_sysctl_ctx;
+} __aligned(CACHE_LINE_SIZE);
+#endif
+
+#define VMBUS_CHAN_ISPRIMARY(chan)	((chan)->ch_subidx == 0)
+
+#ifdef __VMS
 int vmbus_chan_msgproc_choffer(struct vmbus_softc *,
     const struct vmbus_message *, struct vmbus_channel *);
 int vmbus_chan_free(struct vmbus_channel *);
+#else
+/*
+ * If this flag is set, this channel's interrupt will be masked in ISR,
+ * and the RX bufring will be drained before this channel's interrupt is
+ * unmasked.
+ *
+ * This flag is turned on by default.  Drivers can turn it off according
+ * to their own requirement.
+ */
+#define VMBUS_CHAN_FLAG_BATCHREAD	0x0002
 
-uint32_t	vmbus_gpadl_alloc(struct vmbus_softc *);
+#define VMBUS_CHAN_TXF_HASMNF		0x0001
 
-struct vmbus_msghc *
-		vmbus_msghc_get(struct vmbus_softc *, size_t);
-void		vmbus_msghc_put(struct vmbus_softc *, struct vmbus_msghc *);
-void		*vmbus_msghc_dataptr(struct vmbus_msghc *);
-int		vmbus_msghc_exec_noresult(struct vmbus_msghc *);
-int		vmbus_msghc_exec(struct vmbus_softc *, struct vmbus_msghc *);
-const struct vmbus_message *
-		vmbus_msghc_wait_result(struct vmbus_softc *,
-		    struct vmbus_msghc *);
-void		vmbus_msghc_reset(struct vmbus_msghc *, size_t);
+#define VMBUS_CHAN_ST_OPENED_SHIFT	0
+#define VMBUS_CHAN_ST_ONPRIL_SHIFT	1
+#define VMBUS_CHAN_ST_ONSUBL_SHIFT	2
+#define VMBUS_CHAN_ST_ONLIST_SHIFT	3
+#define VMBUS_CHAN_ST_REVOKED_SHIFT	4	/* sticky */
+#define VMBUS_CHAN_ST_OPENED		(1 << VMBUS_CHAN_ST_OPENED_SHIFT)
+#define VMBUS_CHAN_ST_ONPRIL		(1 << VMBUS_CHAN_ST_ONPRIL_SHIFT)
+#define VMBUS_CHAN_ST_ONSUBL		(1 << VMBUS_CHAN_ST_ONSUBL_SHIFT)
+#define VMBUS_CHAN_ST_ONLIST		(1 << VMBUS_CHAN_ST_ONLIST_SHIFT)
+#define VMBUS_CHAN_ST_REVOKED		(1 << VMBUS_CHAN_ST_REVOKED_SHIFT)
 
-#endif /* VMBUS_CHANVAR_H */
+struct vmbus_softc;
+struct vmbus_message;
+
+void		vmbus_event_proc(struct vmbus_softc *, int);
+void		vmbus_event_proc_compat(struct vmbus_softc *, int);
+void		vmbus_chan_msgproc(struct vmbus_softc *,
+		    const struct vmbus_message *);
+void		vmbus_chan_destroy_all(struct vmbus_softc *);
+#endif /* __VMS */
+
+#endif	/* !_VMBUS_CHANVAR_H_ */
